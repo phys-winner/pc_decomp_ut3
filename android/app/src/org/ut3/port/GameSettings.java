@@ -17,6 +17,78 @@ import java.util.Arrays;
 import java.util.Collections;
 
 final class GameSettings {
+    // First match wins; percentages affect the scene, never ResX/ResY or the HUD.
+    private static final String[][] RENDER_SCALE_TIERS = {
+        {"50", ".*\\bmali[ -]?t[0-9]+\\b.*|.*\\badreno\\D*(?:[34][0-9]{2}|505|506)\\b.*|.*\\bpowervr\\s+(?:rogue\\s+)?(?:ge[0-9]+|gx6[0-9]*)\\b.*"},
+        {"75", ".*\\bmali[ -]?g(?:51|52|57|71|72|76)\\b.*\\b(?:mc|mp)\\s*[1-4]\\b.*|.*\\badreno\\D*(?:5[0-9]{2}|610|612)\\b.*"},
+        {"100", ".*"}
+    };
+
+    static int defaultRenderScale(String gpu) {
+        String name = gpu == null ? "" : gpu.toLowerCase(Locale.ROOT);
+        for (String[] tier : RENDER_SCALE_TIERS)
+            if (name.matches(tier[1])) return Integer.parseInt(tier[0]);
+        return 100;
+    }
+
+    /** Reuse the launcher's existing Gpu.get detection, including its per-process cache.
+     *  Reflection bridges its package-private API without changing the shared launcher or
+     *  making this plain-Java INI adapter depend on Android classes in host checks. */
+    private static String detectedGpu() {
+        try {
+            Class<?> activity = Class.forName("org.ut3.port.GameActivity");
+            java.lang.reflect.Field current = activity.getDeclaredField("current");
+            current.setAccessible(true);
+            Object context = ((java.lang.ref.Reference<?>)current.get(null)).get();
+            if (context == null) return "";
+            // launcher.py relocates port.launcher into the application's package.
+            Class<?> gpu = Class.forName(GameSettings.class.getPackage().getName() + ".launcher.Gpu");
+            java.lang.reflect.Method get = gpu.getDeclaredMethod("get", Class.forName("android.content.Context"));
+            get.setAccessible(true);
+            java.lang.reflect.Field renderer = gpu.getDeclaredField("renderer");
+            renderer.setAccessible(true);
+            return (String)renderer.get(get.invoke(null, context));
+        } catch (ReflectiveOperationException | LinkageError unavailable) {
+            return "";
+        }
+    }
+
+    private static String screenPercentage(String text) {
+        String saved = null;
+        if (text != null) for (String line : ini(text).getOrDefault("systemsettings", Collections.emptyList()))
+            if (key(line).equalsIgnoreCase("ScreenPercentage")) saved = value(line);
+        return saved;
+    }
+
+    static String seedRenderScale(String current, String previous, boolean seeded, String gpu) {
+        // Even a saved 100 is a player choice; legacy config repair must preserve it too.
+        String saved = screenPercentage(previous);
+        if (saved != null)
+            return section(current, "SystemSettings", Collections.singletonMap("ScreenPercentage", saved));
+        if (seeded) return current;
+        Map<String, String> video = new LinkedHashMap<>();
+        video.put("ScreenPercentage", Integer.toString(defaultRenderScale(gpu)));
+        video.put("UpscaleScreenPercentage", "True");
+        return section(current, "SystemSettings", video);
+    }
+
+    static String overrideRenderScale(String current, File userdata) {
+        try {
+            File override = new File(userdata, "render-scale");
+            if (!override.isFile()) return current;
+            String text = new String(Files.readAllBytes(override.toPath()), StandardCharsets.US_ASCII).trim();
+            if (!text.matches("[0-9]+")) return current;
+            int scale = Integer.parseInt(text);
+            if (scale < 25 || scale > 100) return current;
+            Map<String, String> video = new LinkedHashMap<>();
+            video.put("ScreenPercentage", Integer.toString(scale));
+            video.put("UpscaleScreenPercentage", "True");
+            return section(current, "SystemSettings", video);
+        } catch (IOException | NumberFormatException ignored) {
+            return current;
+        }
+    }
+
     static int renderWidth(int displayWidth, int displayHeight) {
         return renderWidth(displayWidth, displayHeight, 480);
     }
@@ -27,6 +99,30 @@ final class GameSettings {
         long width = ((Math.round((double)height * displayWidth / displayHeight) + 7) / 8) * 8;
         if (width < 8 || width > 8192) throw new IllegalArgumentException("Unsupported display aspect ratio");
         return (int)width;
+    }
+
+    static int[] renderSize(File engine, int displayWidth, int displayHeight) throws IOException {
+        int width = renderWidth(displayWidth, displayHeight, displayHeight);
+        if (engine.isFile()) {
+            String current = read(engine);
+            if (!legacySeed(current)) {
+                String savedX = "", savedY = "";
+                for (String line : ini(current).getOrDefault("systemsettings", Collections.emptyList())) {
+                    if (key(line).equalsIgnoreCase("ResX")) savedX = value(line);
+                    if (key(line).equalsIgnoreCase("ResY")) savedY = value(line);
+                }
+                try {
+                    int savedWidth = Integer.parseInt(savedX);
+                    int savedHeight = Integer.parseInt(savedY);
+                    if (savedHeight >= 8 && savedWidth >= savedHeight &&
+                        savedWidth <= width && savedHeight <= displayHeight)
+                        return new int[]{savedWidth, savedHeight};
+                } catch (NumberFormatException ignored) {
+                    // The next launch replaces incomplete or malformed dimensions with the display size.
+                }
+            }
+        }
+        return new int[]{width, displayHeight};
     }
 
     // UTEngine is a resolved runtime INI: copying DefaultEngine skips its BaseEngine
@@ -55,6 +151,8 @@ final class GameSettings {
         if (previous == null || repair)
             current = section(current, "SystemSettings", minimumVideo(defaults, width, height));
         String result = minimum(current, defaults, width, height, fps, nativePacer);
+        // Read startup packages through the normal archive path instead of copying each whole file up front.
+        result = section(result, "Engine.StartupPackages", Collections.singletonMap("bSerializeStartupPackagesFromMemory", "False"));
         LinkedHashMap<String, String> locale = new LinkedHashMap<>();
         locale.put("Language", language);
         result = section(result, "Engine.Engine", locale);
@@ -88,7 +186,12 @@ final class GameSettings {
             File backup = new File(engine.getParentFile(), "UTEngine.before-bootstrap-repair.ini.bak");
             if (!backup.exists()) Files.copy(engine.toPath(), backup.toPath());
         }
+        File renderScaleSeed = new File(engine.getParentFile(), ".render-scale-seeded");
+        result = seedRenderScale(result, previous, renderScaleSeed.isFile(),
+            !renderScaleSeed.isFile() && screenPercentage(previous) == null ? detectedGpu() : "");
         write(engine, result);
+        if (!renderScaleSeed.isFile())
+            Files.write(renderScaleSeed.toPath(), "1\n".getBytes(StandardCharsets.US_ASCII));
     }
 
     private static void retireConfigBackups(File directory) throws IOException {
@@ -219,7 +322,8 @@ final class GameSettings {
     }
 
     static boolean nativeFramePacer(String renderer) {
-        if ("gles".equals(renderer)) return false;
+        if ("gles".equals(renderer) || "vulkan".equals(renderer) || "vulkan-turnip".equals(renderer) ||
+            "vulkan-panvk".equals(renderer)) return false;
         if ("dxvk".equals(renderer) || "dxvk-turnip".equals(renderer)) return true;
         throw new IllegalArgumentException("Unsupported renderer");
     }
@@ -229,12 +333,13 @@ final class GameSettings {
         Map<String, String> video = new LinkedHashMap<>();
         if (legacySeed(current) || !ini(current).containsKey("systemsettings"))
             video.putAll(minimumVideo(compatibility, width, height));
-        if (ini(current).getOrDefault("systemsettings", new ArrayList<>()).stream()
-            .noneMatch(line -> key(line).equalsIgnoreCase("ScreenPercentage")))
+        List<String> currentVideo = ini(current).getOrDefault("systemsettings", new ArrayList<>());
+        if (currentVideo.stream().noneMatch(line -> key(line).equalsIgnoreCase("ScreenPercentage")))
             video.put("ScreenPercentage", "100");
+        if (currentVideo.stream().noneMatch(line -> key(line).equalsIgnoreCase("UseVsync")))
+            video.put("UseVsync", "False");
         video.put("ResX", Integer.toString(width));
         video.put("ResY", Integer.toString(height));
-        video.put("UseVsync", "False");
         video.put("OnlyStreamInTextures", "False");
         LinkedHashMap<String, String> timing = new LinkedHashMap<>();
         // DXVK delays its frame-latency signal at the selected native rate.
@@ -262,6 +367,17 @@ final class GameSettings {
         return "INT";
     }
 
+    /** A language saved with another installation must not prevent opening the options. */
+    static String languageForLaunch(File game, String preferred, Locale locale) {
+        if (preferred == null) return defaultLanguage(game, locale);
+        try {
+            validateLanguage(game, preferred);
+            return preferred;
+        } catch (IOException | IllegalArgumentException unavailable) {
+            return "INT";
+        }
+    }
+
     static int[] displayRates(float[] rates) {
         return java.util.stream.IntStream.range(0, rates.length)
             .filter(i -> Float.isFinite(rates[i]) && rates[i] >= 1 && rates[i] <= 1000)
@@ -277,10 +393,46 @@ final class GameSettings {
     }
 
     static String displayOptions(String options, int[] rates) {
+        return displayOptions(options, rates, true);
+    }
+
+    /** openAl false: the game's Hardware OpenAL option cannot be switched on (AndroidPortDataStore.OpenALAvailable). */
+    static String displayOptions(String options, int[] rates, boolean openAl) {
         StringBuilder out = new StringBuilder(options);
         out.append("\n[AndroidPort.AndroidPortDataStore]\n!DisplayFps=ClearArray\n");
         for (int rate : rates) out.append(".DisplayFps=").append(rate).append('\n');
+        out.append("OpenALAvailable=").append(openAl ? "True" : "False").append('\n');
         return out.toString();
+    }
+
+    /** OpenAL (AAudio / EAX) needs Android 10 (API 29), the owner's decision of 24 November 2026; a number in
+     *  userdata/openal-effects-api replaces the threshold for a check, as in the native bridge (openal.c). */
+    static boolean openAlSupported(File userdata, int api) {
+        int need = 29;
+        try {
+            File override = new File(userdata, "openal-effects-api");
+            if (override.isFile()) need = Integer.parseInt(new String(Files.readAllBytes(override.toPath()), StandardCharsets.US_ASCII).trim());
+        } catch (IOException | NumberFormatException ignored) {
+            need = 29;
+        }
+        return api >= need;
+    }
+
+    /** The refusal of OpenAL (AAudio / EAX) below Android 10 in the game's language (the settings it was chosen in). */
+    static String openAlUnsupported(String language, String release) {
+        String text;
+        switch (language == null ? "INT" : language) {
+        case "RUS": text = "Ваша версия Android — %s. Эта функция поддерживается начиная с Android 10"; break;
+        case "DEU": text = "Ihre Android-Version ist %s. Diese Funktion wird ab Android 10 unterstützt"; break;
+        case "FRA": text = "Votre version d'Android est %s. Cette fonction est prise en charge à partir d'Android 10"; break;
+        case "ITA": text = "La tua versione di Android è %s. Questa funzione è supportata a partire da Android 10"; break;
+        case "ESN": text = "Tu versión de Android es %s. Esta función es compatible a partir de Android 10"; break;
+        case "POL": text = "Twoja wersja Androida to %s. Ta funkcja jest obsługiwana od Androida 10"; break;
+        case "CZE": text = "Vaše verze Androidu je %s. Tato funkce je podporována od Androidu 10"; break;
+        case "HUN": text = "Az Android verziója: %s. Ez a funkció Android 10-től támogatott"; break;
+        default: text = "Your Android version is %s. This feature is supported starting with Android 10"; break;
+        }
+        return String.format(java.util.Locale.ROOT, text, release);
     }
 
     static void validateLanguage(File game, String language) throws IOException {
@@ -324,20 +476,24 @@ final class GameSettings {
             "[Engine.Engine]\nGameViewportClientClassName=AndroidPort.AndroidPortViewportClient\n" +
             "[Engine.DataStoreClient]\n+GlobalDataStoreClasses=AndroidPort.AndroidPortDataStore\n" +
             "+GlobalDataStoreClasses=AndroidPort.AndroidPortValueStore\n";
-        write(engine, combine(originalEngine, layer));
+        write(engine, overrideRenderScale(combine(originalEngine, layer), userdata));
         File runtimeGame = new File(engine.getParentFile(), "UTGame.ini");
         String current = runtimeGame.isFile() ? withoutPortOptions(read(runtimeGame)) :
             combine(read(game, "Engine/Config/BaseGame.ini"), read(game, "UTGame/Config/DefaultGame.ini"));
         if (!options.contains("OptionSet=AndroidPort") || !options.contains("<AndroidPort:"))
             throw new IOException("AndroidPort option definitions are missing");
+        // Android's FPS setting owns frame pacing on both renderers.
+        current = section(current, "SmoothFramerate UTUIDataProvider_MenuOption",
+            Collections.singletonMap("OptionSet", "None"));
+        current = section(current, "ControllerVibration UTUIDataProvider_MenuOption",
+            Collections.singletonMap("bRemoveOnPC", "False"));
         write(runtimeGame, combine(combine(current, FORCE_FEEDBACK), options.replaceAll("(?m)^[\\t ]*\\r?\\n", "")));
     }
 
     /*
      * The PC configuration leaves PlayerController.ForceFeedbackManagerClassName
      * empty, so the original never rumbles there; the engine's own XInput
-     * manager (WinDrv.XnaForceFeedbackManager) plays the game's waveforms on a
-     * gamepad in use, which Android passes to the pad's motors.
+     * manager (WinDrv.XnaForceFeedbackManager) produces the game's vibration effects.
      */
     static final String FORCE_FEEDBACK =
         "\n[UTGame.UTPlayerController]\nForceFeedbackManagerClassName=WinDrv.XnaForceFeedbackManager\n" +

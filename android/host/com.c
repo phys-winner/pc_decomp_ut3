@@ -1,5 +1,6 @@
 /* Guest COM object plumbing. */
 #include "com.h"
+#include <string.h>
 
 #define MAX_OBJECTS 65536
 static void *objects[MAX_OBJECTS];
@@ -26,6 +27,31 @@ uint32_t void_com_vtable(void_com_class *cls)
 #define GUEST_HOST_POINTER 8u
 #define GUEST_HEADER 16u
 
+/* Live and cumulative IDirect3D objects. dsound, dinput, Bink and D3DX stay out.
+ * The trap flag lives in core.c; a pasted copy of this file links without it. */
+static uint64_t d3d_objects_live, d3d_objects_total;
+
+static int d3d_class_name(const char *name)
+{
+    return name && strncmp(name, "IDirect3D", 9) == 0;
+}
+
+static int route_trap_armed(void)
+{
+    extern int rhi_route_trap __attribute__((weak));
+    return &rhi_route_trap && rhi_route_trap;
+}
+
+uint64_t rhi_route_d3d_objects(void)
+{
+    return __atomic_load_n(&d3d_objects_total, __ATOMIC_RELAXED);
+}
+
+uint64_t rhi_route_d3d_live(void)
+{
+    return __atomic_load_n(&d3d_objects_live, __ATOMIC_RELAXED);
+}
+
 uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t extra_guest)
 {
     pthread_mutex_lock(&com_lock);
@@ -46,6 +72,10 @@ uint32_t void_com_wrap(void_com_object *object, void_com_class *cls, uint32_t ex
     MEM32(guest) = void_com_vtable(cls);
     MEM32(guest + 4) = index;
     memcpy(GPTR(guest + GUEST_HOST_POINTER), &object, sizeof object);
+    if (route_trap_armed() && d3d_class_name(cls->name)) {
+        __atomic_fetch_add(&d3d_objects_live, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&d3d_objects_total, 1, __ATOMIC_RELAXED);
+    }
     return guest;
 }
 
@@ -98,6 +128,8 @@ uint32_t void_com_release(void_com_object *object)
     pthread_mutex_lock(&com_lock);
     objects[MEM32(guest + 4)] = NULL;
     pthread_mutex_unlock(&com_lock);
+    if (route_trap_armed() && object->cls && d3d_class_name(object->cls->name))
+        __atomic_fetch_sub(&d3d_objects_live, 1, __ATOMIC_RELAXED);
     memset(GPTR(guest), 0, GUEST_HEADER);
     void_gfree(guest);
     if (object->destroy) object->destroy(object);

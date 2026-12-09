@@ -6,14 +6,19 @@
 #include <unistd.h>
 
 int void_modules_start(void);
+void void_mem_trim_init(void);
 void void_files_std_init(void);
 void void_loading_init(void);
 void void_ui_hud_init(void);
 int void_openspy_init(void);
 int void_profiles_init(void);
 void void_texture_cache_init(const char *game);
+void ut3_vorbis_init(void);
 extern void void_crash_exit(uint32_t code);
 extern void void_features_init(void);
+#ifdef UT3_ANDROID_APP
+void ut3_bink_audio_init(void);
+#endif
 #ifdef VOID_FUNCTION_COVERAGE
 extern int void_function_coverage_start(const char *userdata);
 #endif
@@ -38,6 +43,9 @@ int ut3_game_main(const char *game, const char *data, int selftest)
     char log_path[1024];
     if (snprintf(log_path, sizeof log_path, "%s/ut3.log", data) >= (int)sizeof log_path) return 64;
     void_log_open(log_path);
+    const char *launch_line = getenv("UT3_COMMAND_LINE");
+    if (launch_line && *launch_line)
+        void_log("[launch] threaded rendering: %s", strstr(launch_line, " -onethread") ? "off" : "on");
 #ifdef VOID_FUNCTION_COVERAGE
     if (!void_function_coverage_start(data)) return 69;
 #endif
@@ -46,6 +54,7 @@ int ut3_game_main(const char *game, const char *data, int selftest)
     void_threads_init();
     void_dispatch_init();
     if (!void_files_init(game, data)) return 66;
+    void_mem_trim_init();
     void_files_std_init();
     if (!void_modules_init(NULL)) return 67;
     if (!void_openspy_init()) return 67;
@@ -54,6 +63,10 @@ int ut3_game_main(const char *game, const char *data, int selftest)
     void_loading_init();
     void_ui_hud_init();
     void_features_init();
+    ut3_vorbis_init();
+#ifdef UT3_ANDROID_APP
+    ut3_bink_audio_init();
+#endif
     void_machine_enter();
     if (!void_modules_start()) return 68;
     uint32_t base = void_module_exe_base();

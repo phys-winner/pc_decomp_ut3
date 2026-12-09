@@ -3,6 +3,7 @@
 #include "test_native_affinity.c"
 #undef main
 #include "../android/host/d3d9_dxvk.c"
+#include "../android/host/d3d9_internal.h"
 typedef struct {void *native;uint32_t refs,addrefs,releases;} native_record;
 static native_record records[2048];
 static unsigned record_count;
@@ -12,7 +13,25 @@ static native_record *find_native(void *native)
     assert(!"unregistered fixture native pointer");return NULL;
 }
 uint32_t ut3_dxvk_native_call(unsigned kind,void *native,unsigned slot,const uint32_t *args)
-{(void)kind;(void)native;(void)slot;(void)args;assert(!"unexpected native API call");return 0;}
+{
+    assert(kind == 1 && find_native(native)->refs && (slot == 6 || slot == 7));
+    int supported = args[0] == 0 && args[1] == 22;
+    if (slot == 6) return supported;
+    if (!supported || args[2] || !void_vm_writable(args[3], 16)) return D3DERR_INVALIDCALL;
+    uint32_t mode[] = {2106, 972, 60, 22};
+    memcpy(GPTR(args[3]), mode, sizeof mode);
+    return 0;
+}
+int ut3_dxvk_get_display_mode(uint32_t *w, uint32_t *h, uint32_t *rate)
+{
+    *w = 2106; *h = 972; *rate = 60;
+    return 1;
+}
+int void_android_display_size(int *w, int *h)
+{
+    *w = 2340; *h = 1080;
+    return 1;
+}
 uint32_t ut3_dxvk_native_create9(uint32_t sdk){(void)sdk;return 0;}
 uint32_t ut3_dxvk_native_addref(void *native)
 {native_record *r=find_native(native);++r->addrefs;return ++r->refs;}
@@ -72,5 +91,28 @@ int main(void)
     for(unsigned i=0;i<512;++i){assert(!method(many[i],2));assert(!many_native[i]->refs);}
     assert(!live_objects());
     puts("PASS production DXVK native/kind identity hash: stable aliases, incoming refs without extra AddRef, guest AddRef/Release stdcall, pointer reuse, 64 forced collisions, head/middle/tail destruction and 10000 scattered rewraps");
+
+    native_record *adapter = new_native(UINT64_C(0x323456780000));
+    uint32_t guest = ut3_dxvk_wrap_native(1, adapter->native);
+    uint32_t output = void_galloc(16), args[] = {0, 22, 0, output};
+    const uint32_t sizes[][2] = {{2106, 972}, {1170, 540}, {1404, 648},
+                                  {1638, 756}, {1872, 864}, {2344, 1080}};
+    unsigned count = dxvk_guest_call(guest, 1, 6, args);
+    assert(count == sizeof sizes / sizeof *sizes);
+    for (unsigned i = 0; i < count; ++i) {
+        args[2] = i;
+        assert(dxvk_guest_call(guest, 1, 7, args) == 0);
+        assert(MEM32(output) == sizes[i][0] && MEM32(output + 4) == sizes[i][1]);
+        assert(MEM32(output + 8) == 60 && MEM32(output + 12) == 22);
+    }
+    args[2] = count;
+    assert(dxvk_guest_call(guest, 1, 7, args) == D3DERR_INVALIDCALL);
+    args[2] = 1; args[3] = 0;
+    assert(dxvk_guest_call(guest, 1, 7, args) == D3DERR_INVALIDCALL);
+    args[1] = 99;
+    assert(dxvk_guest_call(guest, 1, 6, args) == 0);
+    assert(!method(guest, 2));
+    void_gfree(output);
+    puts("PASS DXVK mode enumeration: native mode, four remaining scales, full size, format and bounds");
     return 0;
 }

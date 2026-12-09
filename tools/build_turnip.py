@@ -27,7 +27,7 @@ def main():
         raise ValueError("Cached Turnip driver hash mismatch")
     sdk = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
     ndk = sdk / "ndk/27.2.12479018"
-    cmake = sdk / "cmake/3.22.1/bin/cmake.exe"
+    cmake = sdk / "cmake/4.1.2/bin/cmake.exe"
     native, runtime = OUT / "native", OUT / "runtime"
     # No build machine paths in the libraries' __FILE__ strings.
     prefix_maps = f"-ffile-prefix-map={ROOT.as_posix()}=. -ffile-prefix-map={sdk.as_posix()}=sdk"

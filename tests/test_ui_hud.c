@@ -6,6 +6,7 @@
 #include <stdarg.h>
 #include "ui_hud_core.inc"
 #include "../android/host/ui_hud.c"
+#include "ui_hud_baseline.inc"
 
 enum { HUD_TEST_SIZE=0x02000000, ROOT_CLASS=0x120000, CLASS_KIND=0x121000,
        FUNCTION_KIND=0x122000,FLOAT_KIND=0x123000,OBJECT_KIND=0x124000,STRUCT_KIND=0x125000,
@@ -95,6 +96,9 @@ static void body(int final)
 }
 static void original_virtual(void) { body(0); }
 static void original_final(void) { body(1); }
+static unsigned rebound_virtual_calls,rebound_final_calls;
+static void rebound_virtual(void) { ++rebound_virtual_calls;original_virtual(); }
+static void rebound_final(void) { ++rebound_final_calls;original_final(); }
 static void fixture(void)
 {
     memset(GPTR(0),0,HUD_TEST_SIZE);memset(&hud_metadata,0,sizeof hud_metadata);memset(&hud_scope,0,sizeof hud_scope);
@@ -139,6 +143,51 @@ static void restored(void)
     assert(getf(CANVAS_OBJECT+0x48)==physical_width&&getf(CANVAS_OBJECT+0x4C)==1080);
     assert(MEM32(CANVAS_OBJECT+0x64)==(uint32_t)physical_width&&MEM32(CANVAS_OBJECT+0x68)==1080);
     assert(getf(HUD_OBJECT+0x504)==256&&getf(HUD_OBJECT+0x508)==128&&getf(HUD_OBJECT+0x50C)==96);
+}
+static volatile unsigned unmatched_calls;
+static unsigned wheel_scale_calls;
+float void_touch_weapon_wheel_scale(void) { ++wheel_scale_calls;return 1.0f; }
+static void unmatched_body(void) { ++unmatched_calls; }
+#ifdef _WIN32
+static double hud_seconds(void)
+{
+    LARGE_INTEGER value,frequency;QueryPerformanceCounter(&value);QueryPerformanceFrequency(&frequency);
+    return (double)value.QuadPart/frequency.QuadPart;
+}
+#endif
+static void unmatched_cases(void)
+{
+    for(unsigned final=0;final<2;++final) {
+        fixture();assert(void_ui_hud_scale_observe(1));
+        hud_original[0]=hud_original[1]=unmatched_body;
+        if(final) { put(CODE,FUNCTION_B);put(FUNCTION_B+0x2C,0xFFFFFFFFu); }
+        else put(CODE,0xFFFFFFFFu);
+        hud_call_state before,expected,actual;state(&before);unsigned prior_calls=unmatched_calls;
+        baseline_hud_opcode(final);state(&expected);hud_restore(&before);
+        hud_opcode(final);state(&actual);assert(!memcmp(&expected,&actual,sizeof actual));
+        assert(unmatched_calls==prior_calls+2);
+        assert(!hud_scope.active&&!crosshair_scope.active);
+#ifdef _WIN32
+        void (*volatile functions[2])(unsigned)={hud_opcode,baseline_hud_opcode};
+        double times[2]={0};
+        for(unsigned pass=0;pass<6;++pass)for(unsigned order=0;order<2;++order) {
+            unsigned baseline=(pass+order)&1u;double begin=hud_seconds();
+            for(unsigned n=0;n<2000000;++n)functions[baseline](final);
+            times[baseline]+=hud_seconds()-begin;
+        }
+        printf("timing unmatched HUD %s native/previous %.4f (native %.6fs previous %.6fs; 12000000 calls/mode)\n",
+               final?"final":"virtual",times[0]/times[1],times[0],times[1]);
+#endif
+    }
+    /* A rejected wheel Function still evaluates the original scale getter. */
+    fixture();assert(void_ui_hud_scale_observe(1));
+    hud_original[0]=hud_original[1]=unmatched_body;
+    hud_metadata.names[2][0]=0x12345678;hud_metadata.names[2][1]=0;
+    put(CODE,FUNCTION_B);put(FUNCTION_B+0x2C,0x12345678);put(FUNCTION_B+0x34,0);
+    unsigned prior_scale=wheel_scale_calls;
+    baseline_hud_opcode(1);hud_opcode(1);
+    assert(wheel_scale_calls==prior_scale+2);
+    puts("PASS unmatched HUD: previous/current helper full guest-state equivalence, callbacks exactly once");
 }
 int main(void)
 {
@@ -268,6 +317,19 @@ int main(void)
     puts("PASS production HUD: default aspect-only dispatch/cache, zero matrix/Canvas/map/portrait changes; 10scale steps; full guest GPR/flags/MMX/XMM/256x87+sp/segments/bases/EH/budget/errno and scratch preservation; anchors/compensation restore");
     puts("PASS production HUD: normal higher-stack nested callback single push/pop; abrupt nonlocal exit recovers only at trusted producer; identity/read-only/owner/NaN/missing-class guards");
     puts("PASS production HUD aspect: 4:3/16:9/20:9 at100/150percent; both drawtargets; default nested/nonlocal cleanup without matrix calls; foreign identity and original scale recomputation preserved;20invalid float cases delegated");
+    for(unsigned already_bound=0;already_bound<2;++already_bound) {
+        fixture();expected_aspect=1;
+        if(already_bound)assert(void_ui_hud_scale_observe(1));
+        void_ui_hud_guest_hot_bind(rebound_virtual,rebound_final);
+        assert(hud_original[0]==rebound_virtual&&hud_original[1]==rebound_final);
+        assert(void_ui_hud_scale_observe(1));
+        assert(void_resolve(HUD_VIRTUAL)==hud_virtual&&void_resolve(HUD_FINAL)==hud_final);
+        void_resolve(HUD_VIRTUAL)();g_esp=GUEST_STACK;g_ecx=HUD_OBJECT;
+        put(FRAME+0xC,CODE);put(CODE,FUNCTION_B);void_resolve(HUD_FINAL)();restored();
+    }
+    assert(rebound_virtual_calls==2&&rebound_final_calls==2);
+    puts("PASS HUD native delegates: before/after aspect binding preserve both scope wrappers and updated VM calls");
+    unmatched_cases();
     run_crosshair_tests();
     return 0;
 }

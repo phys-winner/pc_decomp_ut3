@@ -19,6 +19,10 @@ LATENCY_SOURCE = "https://android.googlesource.com/platform/frameworks/native/+/
 INT64_MAX = (1 << 63) - 1
 
 
+class PendingSurfaceStats(ValueError):
+    pass
+
+
 def seconds(value):
     value = float(value)
     if not math.isfinite(value) or not 0 < value <= 60:
@@ -88,7 +92,7 @@ def parse_timestats(text, uid):
                          "low_10_fps_bucket_estimate": 1000 / p90,
                          "low_1_fps_bucket_estimate": 1000 / p99, "text": block.strip()})
     if not selected:
-        raise ValueError("No matching UT3 SurfaceView frame statistics")
+        raise PendingSurfaceStats("No matching UT3 SurfaceView frame statistics")
     return selected
 
 
@@ -295,8 +299,16 @@ async def capture(args):
         start = time.monotonic()
         try:
             await adb("shell", "dumpsys", "SurfaceFlinger", "--timestats", "-clear", "-enable")
-            await asyncio.sleep(.5)
-            discovery = parse_timestats(await adb("shell", "dumpsys", "SurfaceFlinger", "--timestats", "-dump"), before["uid"])
+            for attempt in range(8):
+                await asyncio.sleep(.5)
+                try:
+                    discovery = parse_timestats(
+                        await adb("shell", "dumpsys", "SurfaceFlinger", "--timestats", "-dump"), before["uid"])
+                except PendingSurfaceStats:
+                    if attempt == 7:
+                        raise
+                else:
+                    break
             if len(discovery) != 1:
                 raise ValueError("No unique active target SurfaceView for latency capture")
             layer_name = discovery[0]["layer_name"]

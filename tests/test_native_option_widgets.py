@@ -291,9 +291,9 @@ class NativeOptionWidgets(unittest.TestCase):
         # Config order of the options is their order on screen (all OptionIndex=0, see above).
         values = ["touchSensitivity", "touchAltSensitivity", "touchScale", "uiScale", "touchOpacity",
                   "touchLeftHanded", "touchInvertY", "touchWasd", "touchGyroSensitivity",
-                  "touchVisible", "touchStaticStick", "touchWeaponSwipe", "touchWeaponButtonSwipe",
+                  "deviceVibration", "touchVisible", "touchStaticStick", "touchWeaponSwipe", "touchWeaponButtonSwipe",
                   "touchWeaponTap", "weaponBarScale", "weaponWheelScale", "fsr1", "antialias"]
-        port = ["touchVehicleProfile", "touchGyro", "language", "fpsLimit"]
+        port = ["touchVehicleProfile", "touchGyro", "executionMode", "language", "fpsLimit"]
         languages = sorted(path.name for path in (ROOT / "android/uscript/AndroidPort").glob("AndroidPortOptions*.ini"))
         self.assertEqual(languages, ["AndroidPortOptions-%s.ini" % code for code in
                                      ("CZE", "DEU", "ESN", "FRA", "HUN", "ITA", "POL", "RUS")] + ["AndroidPortOptions.ini"])
@@ -302,6 +302,7 @@ class NativeOptionWidgets(unittest.TestCase):
             self.assertEqual(re.findall(r"^OptionIndex=(\d+)$", text, re.M), ["0"] * (len(values) + len(port)), language)
             self.assertEqual(re.findall(r"DataStoreMarkup=<AndroidPortValues:(\w+)>", text), values, language)
             self.assertEqual(re.findall(r"DataStoreMarkup=<AndroidPort:(\w+)>", text), port, language)
+            self.assertRegex(text, r'(?m)^DataStoreMarkup=<AndroidPortValues:deviceVibration>\n(?:[^\n]+\n){2}OptionType=UTOT_CheckBox$')
             if language == "AndroidPortOptions.ini":
                 labels = next(line for line in text.splitlines() if 'Tag="language",Labels=' in line)
                 self.assertTrue(labels.isascii(), "INT stock fonts require ASCII language labels")

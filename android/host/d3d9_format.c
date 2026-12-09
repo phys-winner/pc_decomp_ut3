@@ -1,6 +1,7 @@
 /* D3DFORMAT -> GLES 3.2 storage, sampling swizzles and upload conversions.
  * Mali-G76 exposes no S3TC/RGTC, so DXTn and ATIn blocks are decoded. */
 #include "d3d9_internal.h"
+#include "rhi_vk_api.inc"
 
 #define R GL_RED
 #define G GL_GREEN
@@ -90,6 +91,7 @@ const d3d_native_format *d3d_native_find(uint32_t fourcc)
 /* ETC2 is core in GLES 3; ASTC needs the extension (d3d_gl_init). */
 int d3d_native_supported(const d3d_native_format *n)
 {
+    if (d3d_vk_active) return d3d_vk_native_texture(n);
     return n && (!n->astc || d3d_gl_limits.astc_ldr);
 }
 

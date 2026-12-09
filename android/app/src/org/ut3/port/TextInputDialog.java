@@ -28,7 +28,8 @@ final class TextInputDialog extends Dialog {
         content.setFitsSystemWindows(true);
         content.setPadding(padding,padding,padding,padding);
         content.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
-        content.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+        if (android.os.Build.VERSION.SDK_INT >= 29)
+            content.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
         editor=new EditText(getContext());
         editor.setSingleLine(true);
         editor.setTextSize(24);

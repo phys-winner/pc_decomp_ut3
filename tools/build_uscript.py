@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -60,7 +61,9 @@ def main():
         parser.error("Source must contain Classes/*.uc")
     source_pins = {str(path.relative_to(ROOT)): sha(path) for path in sources}
     manifest = json.loads((ROOT / "config/inputs.json").read_text())
-    original = Path(manifest["source_root"])
+    # UT3_ORIGINAL_ROOT: another copy of the same installation (the hash check below still applies), for a
+    # machine where the configured Steam folder no longer holds the game.
+    original = Path(os.environ.get("UT3_ORIGINAL_ROOT") or manifest["source_root"])
     expected = next(row["sha256"] for row in manifest["modules"] if row["path"] == "Binaries/UT3.exe")
     if sha(original / "Binaries/UT3.exe") != expected:
         parser.error("Original UT3 compiler hash differs from config/inputs.json")

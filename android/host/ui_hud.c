@@ -523,6 +523,10 @@ static void hud_opcode(unsigned final)
         /* The common unmatched final call pays no class/name traversal. */
         if(target&&final)target=hud_member(function,0x34,&kind)&&hud_class(kind,"Function");
     }
+    /* Most script calls have no HUD scope. Leave before touching the scope
+     * generation or constructing the restoration path. This also covers nested
+     * calls while an outer HUD scope is active. */
+    if(!target&&!crosshair&&!wheel) { hud_original[final]();return; }
     float factor=wheel&&void_touch_weapon_wheel_scale ? void_touch_weapon_wheel_scale() : hud_scale;
     int entered=target&&hud_enter(g_ecx,factor);
     int previewed=game&&target&&preview_enter(g_ecx);
@@ -535,6 +539,18 @@ static void hud_opcode(unsigned final)
 }
 static void hud_virtual(void) { hud_opcode(0); }
 static void hud_final(void) { hud_opcode(1); }
+
+/* HUD init precedes native feature registration. Keep its saved VM delegates
+ * current, including when aspect correction later unbinds or rebinds. */
+void void_ui_hud_guest_hot_bind(void_fn virtual_entry, void_fn final_entry)
+{
+    if(!hud_ready)return;
+    hud_original[0]=virtual_entry;hud_original[1]=final_entry;
+    if(hud_bound) {
+        void_dispatch_add(HUD_VIRTUAL,hud_virtual);
+        void_dispatch_add(HUD_FINAL,hud_final);
+    }
+}
 
 int void_ui_hud_scale_observe(float scale)
 {

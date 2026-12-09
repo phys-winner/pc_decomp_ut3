@@ -41,6 +41,7 @@ static uint32_t touch_weapon_slots, touch_vehicle_flags;
 static uint32_t weapon_pending;
 static int weapon_previewing;
 extern int void_touch_game_details(uint32_t out[2]) __attribute__((weak));
+extern int void_touch_gamepad_muted(void) __attribute__((weak));
 extern int void_touch_text_request(int,const uint16_t*,int,uint32_t) __attribute__((weak));
 extern int void_touch_text_snapshot(uint16_t[257],uint32_t*,uint32_t*) __attribute__((weak));
 static uint64_t dialog_context;
@@ -1136,17 +1137,23 @@ extern int void_loading_movie_playing(void) __attribute__((weak));
  * load, the pad taken out of play) the motors stop. */
 static uint32_t pad_rumble;
 static uint64_t pad_rumble_ns;
+static int pad_rumble_muted;
 
 void void_input_pad_rumble(uint32_t index, uint16_t left, uint16_t right)
 {
-    static int logged;
+    static unsigned logged;
     if (index) return;
+    int muted = void_touch_gamepad_muted && void_touch_gamepad_muted();
     pthread_mutex_lock(&input_lock);
     pad_rumble = (uint32_t)left << 16 | right;
     pad_rumble_ns = void_monotonic_ns();
-    int first = (left || right) && !logged++;
+    pad_rumble_muted = muted;
+    unsigned route = 1u << muted;
+    int first = (left || right) && !(logged & route);
+    if (first) logged |= route;
     pthread_mutex_unlock(&input_lock);
-    if (first) void_log("[input] first gamepad rumble: motors %u/%u", left, right);
+    if (first) void_log("[input] gamepad rumble: motors %u/%u, controller %s", left, right,
+                        muted ? "muted" : "enabled");
 }
 
 #ifdef UT3_ANDROID_APP
@@ -1160,14 +1167,15 @@ JNIEXPORT jboolean JNICALL Java_org_ut3_port_GameActivity_nativeMoviePlaying(JNI
     (void)env; (void)cls;
     return void_loading_movie_playing && void_loading_movie_playing() ? JNI_TRUE : JNI_FALSE;
 }
-/* Left (low-frequency) motor in the high word, right in the low word, 0-65535 each. */
-JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativeRumble(JNIEnv *env, jclass cls)
+/* The upper word is the gamepad-only mute flag. The low words are the two motor speeds. */
+JNIEXPORT jlong JNICALL Java_org_ut3_port_GameActivity_nativeRumble(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
     pthread_mutex_lock(&input_lock);
     uint32_t motors = void_monotonic_ns() - pad_rumble_ns < UINT64_C(250000000) ? pad_rumble : 0;
+    int muted = pad_rumble_muted;
     pthread_mutex_unlock(&input_lock);
-    return (jint)motors;
+    return ((jlong)muted << 32) | motors;
 }
 JNIEXPORT jboolean JNICALL Java_org_ut3_port_GameActivity_nativeText(JNIEnv *env, jclass cls,
     jstring value, jlong context)

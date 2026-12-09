@@ -3,7 +3,16 @@ package org.ut3.port;
 import java.io.File;
 import org.ut3.port.launcher.TextureBackend;
 
-/** Optional launcher job; the game always retains its ordinary DXT loader. */
+/** Optional launcher job; the game always retains its ordinary DXT loader.
+ *
+ *  Not selective (TextureBackend.selective() stays false; checked on 25 November 2026): the readers do fall back per
+ *  texture (host/d3d9_resource.c looks every DXT texture up in the cache; Vulkan keeps the original blocks of each
+ *  BC format the driver samples, d3d_vk_original_texture), but the OpenGL ES renderer has no S3TC storage at all
+ *  (host/d3d9_format.c): a texture missing from the cache is decoded to RGBA8 on the CPU even where the driver
+ *  samples that DXT format. A conversion limited to the formats the launcher's GLES probe calls missing (PowerVR:
+ *  DXT5 only) would leave the DXT1 textures on the CPU decode, worse than converting all; elsewhere UT3's data
+ *  (DXT1 and DXT5 only) and the measured drivers (all BC formats or none) make it convert everything anyway. The
+ *  converter (android/texconv/ut3tex.cpp) also writes a new cache file each time and cannot extend one. */
 public final class TextureConverter implements TextureBackend {
     static { System.loadLibrary("texconv"); }
     private static native long[] nativeScan(String game);

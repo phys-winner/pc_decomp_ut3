@@ -233,6 +233,38 @@ void __wrap_sub_00BC12C0(void)
     vm_variable_finish(sp, property, result, address, address);
 }
 
+extern void __real_sub_00BD52C0(void);
+
+/* The VM's plain UProperty copy needs no per-element virtual callbacks. */
+void __wrap_sub_00BD52C0(void)
+{
+    if (core_native_mode() != 1 || (MEM32(g_ecx + 0x4C) & 0x00400000u) ||
+        MEM32(0x01729684u) != 0x10014FB0u) {
+        __real_sub_00BD52C0();
+        return;
+    }
+    const uint32_t sp = g_esp, dst = ARG(0), src = ARG(1);
+    const uint32_t count = MEM32(g_ecx + 0x48) * MEM32(g_ecx + 0x44);
+    if ((uint64_t)dst + count > 0x100000000ull || (uint64_t)src + count > 0x100000000ull ||
+        (count && ((dst < sp && (uint64_t)dst + count > sp - 16u) ||
+                   (src < sp && (uint64_t)src + count > sp - 16u)))) {
+        __real_sub_00BD52C0();
+        return;
+    }
+    MEM32(sp - 4u) = count;
+    MEM32(sp - 8u) = src;
+    MEM32(sp - 12u) = dst;
+    MEM32(sp - 16u) = RECOMP_RETADDR;
+    if (count) memmove(GPTR(dst), GPTR(src), count);
+    g_eax = g_ecx = dst;
+    g_edx = count;
+    g_flag_k = FK_ADD;
+    g_flag_a = sp - 12u;
+    g_flag_b = 12;
+    g_flag_cf = sp < sp - 12u;
+    g_esp = sp + 24u;
+}
+
 /* SetShaderParameter: cdecl (shader, {uint16 buffer, base, bytes}, data, array index).
  * Keep the full register/flag and callback contract, including saved stack slots a callback can modify.
  * The null-RHI assertion and comparison mode run the original once because their callbacks have side effects. */
@@ -302,6 +334,7 @@ void void_core_native_init(void)
     void_dispatch_add(0x00E2DC90u, __wrap_sub_00E2DC90);
     void_dispatch_add(0x00BC1310u, __wrap_sub_00BC1310);
     void_dispatch_add(0x00BC12C0u, __wrap_sub_00BC12C0);
+    void_dispatch_add(0x00BD52C0u, __wrap_sub_00BD52C0);
     void_dispatch_add(0x00EC2580u, __wrap_sub_00EC2580);
     void_dispatch_add(0x00EC2610u, __wrap_sub_00EC2610);
     void_dispatch_add(0x00EC26A0u, __wrap_sub_00EC26A0);

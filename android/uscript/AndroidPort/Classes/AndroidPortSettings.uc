@@ -14,6 +14,7 @@ var config string renderer, language;
 var config int fpsLimit;
 var config bool fsr1, antialias;
 var config int executionMode;
+var config bool deviceVibration;
 
 function int GyroMode()
 {
@@ -40,4 +41,5 @@ defaultproperties
     language="INT"
     fpsLimit=60
     executionMode=0
+    deviceVibration=true
 }

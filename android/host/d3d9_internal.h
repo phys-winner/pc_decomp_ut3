@@ -9,6 +9,7 @@
 #define VOID_D3D9_INTERNAL_H
 
 #include "com.h"
+#include "rhi_context.h"
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
 #include "../../reference/mojoshader/mojoshader.h"
@@ -224,12 +225,17 @@ typedef struct d3d_state {
     uint32_t ss[20][14];          /* samplers 0-15 and vertex samplers (D3DDMAPSAMPLER, 257-260) */
     uint32_t tss[8][33];
     float transforms[512][16];    /* D3DTS_VIEW(2), PROJECTION(3), TEXTUREn(16-23), WORLDn(256+n) */
+    union {
+    RhiConstantData constants;
+    struct {
     float vs_f[256][4];
     int32_t vs_i[16][4];
     int32_t vs_b[16];
     float ps_f[224][4];
     int32_t ps_i[16][4];
     int32_t ps_b[16];
+    };
+    };
     uint32_t viewport[4];
     float viewport_z[2];
     uint32_t scissor[4];
@@ -268,6 +274,7 @@ struct d3d_device {
     d3d_surface *rt[4];
     d3d_surface *ds;
     d3d_state st;
+    RhiConstants *constants;      /* context-owned metadata over st.constants */
     d3d_stateblock *recording;
     GLuint fbo, read_fbo, draw_fbo;
     int fbo_dirty;

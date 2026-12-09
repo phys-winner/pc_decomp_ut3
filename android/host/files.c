@@ -83,6 +83,10 @@ typedef struct dir_listing {
 static dir_listing *listings[LISTING_BUCKETS];
 static pthread_mutex_t listing_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t listing_hits, listing_loads;
+/* Exact-path stat misses remain valid only while these listings do. */
+static uint32_t listing_generation;
+/* Per-lookup evidence: errors and target-stat failures never prove absence. */
+static _Thread_local int stat_miss_confirmed, stat_miss_uncertain;
 
 static uint64_t path_key(const char *path, size_t length)
 {
@@ -130,6 +134,7 @@ static void archive_changed(const char *path)
 
 static void listing_free(dir_listing *l)
 {
+    __atomic_add_fetch(&listing_generation, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < l->count; ++i) free(l->entries[i].name);
     free(l->entries);
     free(l->path);
@@ -146,25 +151,37 @@ static dir_listing *listing_get(const char *dir, int load)
         if (l->key == key && !strcmp(l->path, dir)) { ++listing_hits; return l; }
     if (!load) return NULL;
     DIR *d = opendir(length ? dir : "/");
-    if (!d) return NULL;
+    if (!d) { stat_miss_uncertain = 1; return NULL; }
     dir_listing *l = (dir_listing *)calloc(1, sizeof *l);
+    if (!l) { closedir(d); stat_miss_uncertain = 1; return NULL; }
+    l->path = strdup(dir);
+    if (!l->path) { closedir(d); free(l); stat_miss_uncertain = 1; return NULL; }
     int capacity = 0;
     struct dirent *e;
-    while ((e = readdir(d))) {
+    while ((errno = 0, e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (l->count == capacity) {
             capacity = capacity ? capacity * 2 : 32;
-            l->entries = (listed_entry *)realloc(l->entries, sizeof *l->entries * (size_t)capacity);
+            listed_entry *grown = (listed_entry *)realloc(l->entries, sizeof *l->entries * (size_t)capacity);
+            if (!grown) { errno = ENOMEM; break; }
+            l->entries = grown;
         }
         listed_entry *entry = &l->entries[l->count++];
         memset(entry, 0, sizeof *entry);
         entry->name = strdup(e->d_name);
+        if (!entry->name) { errno = ENOMEM; break; }
         entry->folded = folded_hash(e->d_name);
         entry->kind = e->d_type == DT_DIR ? DT_DIR : e->d_type == DT_REG ? DT_REG : DT_UNKNOWN;
     }
-    closedir(d);
+    int scan_error = errno;
+    if (closedir(d) && !scan_error) scan_error = errno;
+    if (scan_error) {
+        stat_miss_uncertain = 1;
+        listing_free(l);
+        errno = scan_error;
+        return NULL;
+    }
     l->key = key;
-    l->path = strdup(dir);
     l->next = *slot;
     *slot = l;
     ++listing_loads;
@@ -182,6 +199,8 @@ static listed_entry *listing_find(dir_listing *l, const char *name)
 /* A directory's contents changed through this host (created, removed, renamed). */
 static void listing_forget(const char *dir)
 {
+    /* A missing parent may have no listing to free. */
+    __atomic_add_fetch(&listing_generation, 1, __ATOMIC_RELEASE);
     size_t length = strlen(dir);
     uint64_t key = path_key(dir, length);
     pthread_mutex_lock(&listing_lock);
@@ -224,6 +243,7 @@ static int listing_lookup(const char *dir, const char *name, char *actual, size_
     if (l) {
         listed_entry *entry = listing_find(l, name);
         result = entry != NULL;
+        if (!entry) stat_miss_confirmed = 1;
         if (entry) {
             snprintf(actual, cap, "%s", entry->name);
             if (kind) *kind = entry->kind;
@@ -247,6 +267,7 @@ static int cached_stat(const char *path, struct stat *out)
     listed_entry *entry = l ? listing_find(l, name) : NULL;
     int result;
     if (l && !entry) {
+        stat_miss_confirmed = 1;
         errno = ENOENT;
         result = -1;
     } else if (entry && entry->stat_valid) {
@@ -255,6 +276,7 @@ static int cached_stat(const char *path, struct stat *out)
     } else {
         result = stat(path, out);
         int e = errno;
+        if (result) stat_miss_uncertain = 1;
         if (!result && entry) { entry->st = *out; entry->stat_valid = 1; }
         errno = e;
     }
@@ -265,6 +287,7 @@ static int cached_stat(const char *path, struct stat *out)
 void void_files_set_overlay(const char *dir)
 {
     snprintf(overlay_root, sizeof overlay_root, "%s", dir ? dir : "");
+    __atomic_add_fetch(&listing_generation, 1, __ATOMIC_RELEASE);
 }
 
 /* The app's private, fast storage for derived data (program binaries). */
@@ -300,6 +323,7 @@ static void add_mount(const char *win, const char *host_fmt, const char *base)
 
 int void_files_init(const char *game, const char *data)
 {
+    __atomic_add_fetch(&listing_generation, 1, __ATOMIC_RELEASE);
     snprintf(game_root, sizeof game_root, "%s", game);
     snprintf(data_root, sizeof data_root, "%s", data);
     /* Longest prefixes first. */
@@ -389,6 +413,7 @@ static int resolve_component(char *base, size_t cap, const char *name, unsigned 
         return listed;
     }
     if (cache_only) return -1;
+    stat_miss_uncertain = 1;
     if (kind) *kind = DT_UNKNOWN;
     snprintf(base + len, cap - len, "/%s", name);
     struct stat st;
@@ -1041,15 +1066,24 @@ WINAPI_EXPORT(K32, WriteFile, 5)
         return 1;
     }
     if (f->zip) { void_set_last_error(ERROR_ACCESS_DENIED_); return 0; }
+    /* FUSE writes can stall for 100+ ms. Keep the file object (including its
+     * descriptor and kept timestamps) alive across a concurrent CloseHandle. */
+    int blocking = size != 0;
+    /* File handle refs are changed only by guest calls owning the machine.
+     * Retain before releasing it; no handle-table slot (or allocation) needed.
+     * The matching release uses the runtime's handle_lock after reacquisition. */
+    void_object *retained = blocking ? void_handle_get(h, VOID_OBJ_FILE) : NULL;
+    if (retained) ++retained->refs;
+    int fd = f->fd;
+    off_t offset = overlapped ? (off_t)MEM32(overlapped + 8) | ((off_t)MEM32(overlapped + 12) << 32) : 0;
+    if (blocking) void_blocking_begin();
     ssize_t put;
-    if (overlapped) {
-        off_t offset = (off_t)MEM32(overlapped + 8) | ((off_t)MEM32(overlapped + 12) << 32);
-        put = pwrite(f->fd, GPTR(buffer), size, offset);
-    } else {
-        put = write(f->fd, GPTR(buffer), size);
-    }
+    if (overlapped) put = pwrite(fd, GPTR(buffer), size, offset);
+    else put = write(fd, GPTR(buffer), size);
     int e = errno;
+    if (blocking) void_blocking_end();
     if (file_restore_kept_times(f) && put >= 0) { put = -1; e = errno; }
+    if (retained) void_object_release(retained);
     if (put < 0) { void_set_last_error(void_errno_to_win32(e)); return 0; }
     if (written_out) MEM32(written_out) = (uint32_t)put;
     return 1;
@@ -1172,8 +1206,9 @@ static void fill_file_metadata(const struct stat *st, uint32_t out)
 
 /* The host stat of a guest path, with the machine released; 0 on success,
  * else the Win32 error. */
-static uint32_t stat_guest_path(const char *path, struct stat *st)
+static uint32_t stat_guest_path_lookup(const char *path, struct stat *st)
 {
+    stat_miss_confirmed = stat_miss_uncertain = 0;
     if (!path) return ERROR_PATH_NOT_FOUND_;
     void_blocking_begin();
     int parent_ok = 0, leaf = -1;
@@ -1189,6 +1224,56 @@ static uint32_t stat_guest_path(const char *path, struct stat *st)
     }
     free(host);
     void_blocking_end();
+    return error;
+}
+
+/* Repeated missing attributes need no path resolution or archive lookup until
+ * a listing changes. Only absolute installation paths are admitted: profiles
+ * and saves can change externally and UT3 has no watcher for them. Relative
+ * paths stay live too, since their meaning changes with the current directory.
+ * The overlay follows the same immutability contract as cached_stat. */
+#define STAT_MISS_SLOTS 1024u
+#define STAT_MISS_PATH 200u
+static struct stat_miss { uint32_t generation, error; char path[STAT_MISS_PATH]; } stat_misses[STAT_MISS_SLOTS];
+static pthread_mutex_t stat_miss_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t stat_miss_slot(const char *path, size_t length)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < length; ++i) h = (h ^ (uint8_t)path[i]) * 16777619u;
+    return h & (STAT_MISS_SLOTS - 1);
+}
+
+static uint32_t stat_guest_path(const char *path, struct stat *st)
+{
+    size_t length = path ? strlen(path) : 0;
+    if (length < 3 || length >= STAT_MISS_PATH || (path[0] | 0x20) < 'a' ||
+        (path[0] | 0x20) > 'z' || path[1] != ':' ||
+        (path[2] != '\\' && path[2] != '/')) return stat_guest_path_lookup(path, st);
+    struct stat_miss *slot = &stat_misses[stat_miss_slot(path, length)];
+    uint32_t generation = __atomic_load_n(&listing_generation, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&stat_miss_lock);
+    uint32_t cached = slot->error && slot->generation == generation + 1u && !strcmp(slot->path, path) ? slot->error : 0;
+    pthread_mutex_unlock(&stat_miss_lock);
+    if (cached) return cached;
+    uint32_t error = stat_guest_path_lookup(path, st);
+    if (stat_miss_confirmed && !stat_miss_uncertain &&
+        (error == ERROR_FILE_NOT_FOUND_ || error == ERROR_PATH_NOT_FOUND_) &&
+        __atomic_load_n(&listing_generation, __ATOMIC_ACQUIRE) == generation) {
+        char norm[1024];
+        static const char game_mount[] = "C:\\Games\\UT3";
+        size_t n = sizeof game_mount - 1;
+        /* Normalize only for admission, so .. cannot cache a mutable-root miss.
+         * Cache hits still use the caller's exact, case-sensitive guest path. */
+        if (normalize(path, norm, sizeof norm) && !strncasecmp(norm, game_mount, n) &&
+            (norm[n] == 0 || norm[n] == '\\')) {
+            pthread_mutex_lock(&stat_miss_lock);
+            memcpy(slot->path, path, length + 1);
+            slot->error = error;
+            slot->generation = generation + 1u;
+            pthread_mutex_unlock(&stat_miss_lock);
+        }
+    }
     return error;
 }
 

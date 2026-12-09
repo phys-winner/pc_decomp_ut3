@@ -1,0 +1,10 @@
+{
+  "recorded_at": "2026-11-24",
+  "driver": "Mesa PanVK for Mali on kbase: mali-panvk 27.0.0-devel, JimVulkan r10 with the CSF tiler OOM handler and the Kraid fragment compiler",
+  "origin": "the Frostpunk port's build of 19 November 2026 (libvulkan_panfrost-fixed.so), as the BioShock port pins and stages it in build/panvk-runtime: the reference PanVK binary of all ports; copied unchanged, no network download",
+  "driver_filename": "libvulkan_panfrost.so",
+  "driver_size": 24353712,
+  "driver_sha256": "6e85bc6f076289101b9da04373f1e36640f8cb2aea6132b9f31c49cf4285a836",
+  "page_size": "4 KiB kernel pages only (the kbase backend's mmap offsets); the launcher and the game refuse the bundled driver elsewhere",
+  "notice": "PanVK-NOTICE.txt"
+}

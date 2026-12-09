@@ -1,10 +1,19 @@
 /* IDirect3D9 and IDirect3DDevice9. */
 #include "d3d9_internal.h"
+#include "rhi_context.h"
+#include "rhi_shader.inc"
+#include "rhi_constants.inc"
+#define RHI_TRACE_COM
+#include "rhi_trace.inc"
 #include "d3d9_thread.inc"
+#include "rhi_vk_api.inc"
+#include "rhi_commands.h"
 #include "input.h"
 #include <math.h>
 
 d3d_device *g_d3d_device;
+static d3d_device *rhi_boot_native_device; /* host device with com.guest 0; not a COM wrapper */
+static int rhi_mode; /* Cached startup mode, also gates native buffer consumers. */
 /* The APK supplies physical window dimensions; the shell keeps input's size. */
 extern int void_android_display_size(int *w, int *h) __attribute__((weak));
 extern uint32_t ut3_dxvk_create9(uint32_t sdk) __attribute__((weak));
@@ -22,6 +31,8 @@ static const char pc_caps_hex[] =
     "040000000000000000000046FFFFFF00FFFFFF0010000000FF0000000003FEFF000100000003FFFF00E07F47510000000000000000000000"
     "0000000000000000020000000F0300000400000000030003010000001800000020000000040000001F000000180000002000000004000000"
     "0002000000070303FFFF0000FFFF00000010000000100000";
+
+#include "rhi_boot.inc"
 
 typedef struct { void_com_object com; } d3d9_t;
 
@@ -67,9 +78,9 @@ COM_METHOD(d3d9, QueryInterface, 3)
 COM_METHOD(d3d9, AddRef, 1) { return void_com_addref((void_com_object *)void_com_host(THIS_)); }
 COM_METHOD(d3d9, Release, 1) { return void_com_release((void_com_object *)void_com_host(THIS_)); }
 COM_METHOD(d3d9, RegisterSoftwareDevice, 2) { return D3DERR_INVALIDCALL; }
-COM_METHOD(d3d9, GetAdapterCount, 1) { return 1; }
+RHI_BOOT_ADAPTER(GetAdapterCount, 1, 4) { return 1; }
 
-COM_METHOD(d3d9, GetAdapterIdentifier, 4)
+RHI_BOOT_ADAPTER(GetAdapterIdentifier, 4, 5)
 {
     if (ARG(1)) return D3DERR_INVALIDCALL;
     uint32_t out = ARG(3);
@@ -127,32 +138,57 @@ static int adapter_display_size(uint32_t size[2])
     return 1;
 }
 
-static int extra_display_mode(uint32_t size[2])
+static unsigned append_display_mode(uint32_t sizes[][2], unsigned count, uint32_t w, uint32_t h)
 {
-    if (!adapter_display_size(size)) return 0;
-    for (unsigned i = 0; i < MODE_COUNT; ++i)
-        if (modes[i][0] == size[0] && modes[i][1] == size[1]) return 0;
-    return 1;
+    for (unsigned i = 0; i < count; ++i)
+        if (sizes[i][0] == w && sizes[i][1] == h) return count;
+    sizes[count][0] = w;
+    sizes[count][1] = h;
+    return count + 1;
 }
 
-COM_METHOD(d3d9, GetAdapterModeCount, 3)
+unsigned void_d3d_add_android_modes(uint32_t sizes[][2], unsigned count, uint32_t limit)
 {
-    uint32_t native[2];
-    return !ARG(1) && mode_format_ok(ARG(2)) ? (uint32_t)MODE_COUNT + (uint32_t)extra_display_mode(native) : 0;
+    int w, h;
+    if (!void_android_display_size || !void_android_display_size(&w, &h) ||
+        h < 16 || w < h || w > 8192) return count;
+    for (unsigned scale = 50; scale < 100; scale += 10) {
+        uint32_t width = (w * scale + 50) / 100;
+        uint32_t height = (h * scale + 50) / 100;
+        if (width <= limit) count = append_display_mode(sizes, count, width, height);
+    }
+    /* Match GameSettings.renderWidth at 100%. */
+    uint32_t full_width = ((uint32_t)w + 7u) & ~7u;
+    if (full_width <= limit) count = append_display_mode(sizes, count, full_width, h);
+    return count;
 }
 
-COM_METHOD(d3d9, EnumAdapterModes, 5)
+static unsigned gles_display_modes(uint32_t sizes[][2])
+{
+    memcpy(sizes, modes, sizeof modes);
+    unsigned count = MODE_COUNT;
+    uint32_t current[2];
+    if (adapter_display_size(current)) count = append_display_mode(sizes, count, current[0], current[1]);
+    return void_d3d_add_android_modes(sizes, count, d3d_gl_limits.max_texture ? d3d_gl_limits.max_texture : 8192);
+}
+
+RHI_BOOT_ADAPTER(GetAdapterModeCount, 3, 6)
+{
+    uint32_t sizes[MODE_COUNT + 7][2];
+    return !ARG(1) && mode_format_ok(ARG(2)) ? gles_display_modes(sizes) : 0;
+}
+
+RHI_BOOT_ADAPTER(EnumAdapterModes, 5, 7)
 {
     uint32_t format = ARG(2), index = ARG(3), out = ARG(4);
-    if (ARG(1) || !mode_format_ok(format) || index > MODE_COUNT) return D3DERR_INVALIDCALL;
-    uint32_t native[2];
-    const uint32_t *size = index < MODE_COUNT ? modes[index] : extra_display_mode(native) ? native : NULL;
-    if (!size) return D3DERR_INVALIDCALL;
+    uint32_t sizes[MODE_COUNT + 7][2];
+    if (ARG(1) || !mode_format_ok(format) || index >= gles_display_modes(sizes)) return D3DERR_INVALIDCALL;
+    const uint32_t *size = sizes[index];
     MEM32(out) = size[0]; MEM32(out + 4) = size[1]; MEM32(out + 8) = adapter_refresh_rate(); MEM32(out + 12) = format;
     return D3D_OK;
 }
 
-COM_METHOD(d3d9, GetAdapterDisplayMode, 3)
+RHI_BOOT_ADAPTER(GetAdapterDisplayMode, 3, 8)
 {
     uint32_t size[2];
     if (ARG(1) || !adapter_display_size(size)) return D3DERR_INVALIDCALL;
@@ -161,7 +197,7 @@ COM_METHOD(d3d9, GetAdapterDisplayMode, 3)
     return D3D_OK;
 }
 
-COM_METHOD(d3d9, CheckDeviceType, 6)
+RHI_BOOT_ADAPTER(CheckDeviceType, 6, 9)
 {
     uint32_t adapter_format = ARG(3), back = ARG(4);
     return (adapter_format == 22 || adapter_format == 23) && (back == 21 || back == 22 || back == 23 || back == 0)
@@ -202,7 +238,7 @@ static int format_supported(uint32_t usage, uint32_t rtype, uint32_t format)
     return format != FOURCC('N','U','L','L');
 }
 
-COM_METHOD(d3d9, CheckDeviceFormat, 7)
+RHI_BOOT_ADAPTER(CheckDeviceFormat, 7, 10)
 {
     uint32_t usage = ARG(4), rtype = ARG(5), format = ARG(6);
     int ok = format_supported(usage, rtype, format);
@@ -226,7 +262,7 @@ COM_METHOD(d3d9, CheckDeviceMultiSampleType, 7)
 COM_METHOD(d3d9, CheckDepthStencilMatch, 6) { return D3D_OK; }
 COM_METHOD(d3d9, CheckDeviceFormatConversion, 5) { return D3D_OK; }
 
-COM_METHOD(d3d9, GetDeviceCaps, 4)
+RHI_BOOT_ADAPTER(GetDeviceCaps, 4, 14)
 {
     fill_caps(ARG(3));
     return D3D_OK;
@@ -261,9 +297,10 @@ WINAPI_EXPORT("d3d9.dll", Direct3DCreate9, 1)
         }
         return ut3_dxvk_create9(ARG(0));
     }
-    void_log("[d3d9] renderer=gles");
+    void_log("[d3d9] frontend backend=%s", renderer && !strcmp(renderer, "vulkan") ? "vulkan" : "gles");
     d3d9_t *d = (d3d9_t *)calloc(1, sizeof *d);
     uint32_t guest = void_com_wrap(&d->com, &d3d9_class, 0);
+    if (rhi_mode == 2) rhi_boot_phase = 1;
     void_log("[d3d9] Direct3DCreate9(%u) = %08X", ARG(0), guest);
     return guest;
 }
@@ -325,11 +362,19 @@ static void set_default_viewport(d3d_device *dev, d3d_surface *rt)
 }
 
 /* Reference counts the device holds on bound objects, like D3D. */
+static void d3d_object_ref(void *object, int delta)
+{
+    if (!object) return;
+    if (__builtin_expect(rhi_shader_token_on(), 0) && rhi_shader_payload_ref(object, delta)) return;
+    if (delta > 0) void_com_addref((void_com_object *)object);
+    else void_com_release((void_com_object *)object);
+}
+
 void d3d_ref_set(void **slot, void *object)
 {
     if (*slot == object) return;
-    if (object) void_com_addref((void_com_object *)object);
-    if (*slot) void_com_release((void_com_object *)*slot);
+    d3d_object_ref(object, 1);
+    d3d_object_ref(*slot, -1);
     *slot = object;
 }
 #define bind_ref d3d_ref_set
@@ -337,14 +382,23 @@ void d3d_ref_set(void **slot, void *object)
 void d3d_state_release(d3d_state *state)
 {
     for (int i = 0; i < 20; ++i) bind_ref(&state->textures[i], NULL);
-    for (int i = 0; i < 16; ++i) bind_ref(&state->streams[i], NULL);
-    bind_ref(&state->indices, NULL);
+    for (int i = 0; i < 16; ++i) if (rhi_mode) rhi_buffer_ref_set(&state->streams[i], NULL); else bind_ref(&state->streams[i], NULL);
+    if (rhi_mode) rhi_buffer_ref_set(&state->indices, NULL); else bind_ref(&state->indices, NULL);
     bind_ref(&state->decl, NULL);
     bind_ref(&state->vs, NULL);
     bind_ref(&state->ps, NULL);
 }
 
-static void *host_or_null(uint32_t guest) { return guest ? void_com_host(guest) : NULL; }
+extern int rhi_token_active(void);
+extern void *rhi_guest_object(uint32_t guest);
+extern uint32_t rhi_release_object(void_com_object *object);
+static void *host_or_null(uint32_t guest)
+{
+    if (!guest) return NULL;
+    /* Absent switch: one cached flag, then the port14 void_com_host path. */
+    if (__builtin_expect(!rhi_token_active(), 1)) return void_com_host(guest);
+    return rhi_guest_object(guest);
+}
 
 /* Render target and depth slots hold a reference on the surface's owner: a
  * texture level keeps its texture alive while bound (as in D3D9). */
@@ -353,7 +407,7 @@ static int bind_surface(d3d_surface **slot, d3d_surface *s)
 {
     if (*slot == s) return 0;
     if (s) void_com_addref(d3d_surface_owner(s));
-    if (*slot) void_com_release(d3d_surface_owner(*slot));
+    if (*slot) rhi_release_object(d3d_surface_owner(*slot));
     *slot = s;
     return 1;
 }
@@ -370,9 +424,9 @@ static void make_backbuffer(d3d_device *dev)
     }
     uint32_t format = dev->pp[2] ? dev->pp[2] : 22;
     if (format == 0) format = 22;
-    if (dev->backbuffer) void_com_release(&dev->backbuffer->com);
+    if (dev->backbuffer) rhi_release_object(&dev->backbuffer->com);
     dev->backbuffer = d3d_surface_new(dev, w, h, format, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, 0);
-    if (dev->auto_depth) { void_com_release(&dev->auto_depth->com); dev->auto_depth = NULL; }
+    if (dev->auto_depth) { rhi_release_object(&dev->auto_depth->com); dev->auto_depth = NULL; }
     if (dev->pp[9]) dev->auto_depth = d3d_surface_new(dev, w, h, dev->pp[10], D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT, 0);
     for (int i = 0; i < 4; ++i) bind_surface(&dev->rt[i], NULL);
     bind_surface(&dev->ds, NULL);
@@ -457,6 +511,11 @@ COM_METHOD(dev, Reset, 2)
     bound_clear();
     set_default_viewport(d, d->backbuffer);
     d3d_rt_device_reset(d);
+    /* Queries survive Reset, but the guest addresses are not a contract across
+     * it. Drop the poll cache; the next borrow refills from the registry. */
+    rhi_query_cache_invalidate();
+    if (rhi_mode) rhi_buffer_collect();
+    rhi_boot_step(RHI_BOOT_RESET);
     void_log("[d3d9] Reset %ux%u format %u depth %u/%u", d->pp[0], d->pp[1], d->pp[2], d->pp[9], d->pp[10]);
     return D3D_OK;
 }
@@ -470,7 +529,10 @@ COM_METHOD(dev, Present, 5)
     void_postfx_present(THIS_);
     { extern void ut3_adpf_work_end(void); ut3_adpf_work_end(); }
     d3d_gl_present(d);
+    if (rhi_mode) rhi_buffer_collect();
     ++d->frame;
+    extern void void_wait_stats_tick(uint32_t frame);
+    void_wait_stats_tick(d->frame);
     d3d_gl_frame_pace();
     if (recomp_yield_hook) recomp_yield_hook();
     return D3D_OK;
@@ -573,12 +635,28 @@ COM_METHOD(dev, UpdateSurface, 5)
     d3d_update_surface((d3d_surface *)void_com_host(ARG(1)), ARG(2), (d3d_surface *)void_com_host(ARG(3)), ARG(4));
     return D3D_OK;
 }
+COM_METHOD(dev, UpdateSurfaceNative, 5)
+{
+    return rhi_texture_update_surface(host_or_null(ARG(1)), ARG(2), host_or_null(ARG(3)), ARG(4));
+}
+COM_METHOD(dev, UpdateSurfaceChecked, 5)
+{
+    return rhi_texture_update_surface_checked(host_or_null(ARG(1)), ARG(2), host_or_null(ARG(3)), ARG(4));
+}
 
 void d3d_update_texture(d3d_texture *src, d3d_texture *dst);
 COM_METHOD(dev, UpdateTexture, 3)
 {
     d3d_update_texture((d3d_texture *)void_com_host(ARG(1)), (d3d_texture *)void_com_host(ARG(2)));
     return D3D_OK;
+}
+COM_METHOD(dev, UpdateTextureNative, 3)
+{
+    return rhi_texture_update(host_or_null(ARG(1)), host_or_null(ARG(2)));
+}
+COM_METHOD(dev, UpdateTextureChecked, 3)
+{
+    return rhi_texture_update_checked(host_or_null(ARG(1)), host_or_null(ARG(2)));
 }
 
 /* GetRenderTargetData's destination copy: an offscreen plain surface's own, or a SYSTEMMEM
@@ -595,14 +673,16 @@ static uint32_t system_copy(d3d_surface *s)
     return t->sysmem[index];
 }
 
-COM_METHOD(dev, GetRenderTargetData, 3)
+static inline uint32_t read_target_data(d3d_surface *src, d3d_surface *dst, int mark)
 {
-    d3d_surface *src = (d3d_surface *)host_or_null(ARG(1)), *dst = (d3d_surface *)host_or_null(ARG(2));
     uint32_t mem = dst ? system_copy(dst) : 0;
     if (!src || !mem || src->width != dst->width || src->height != dst->height) return D3DERR_INVALIDCALL;
     d3d_gl_read_surface(src, mem, dst->pitch);
+    if (mark) rhi_texture_surface_written(dst, NULL);
     return D3D_OK;
 }
+COM_METHOD(dev, GetRenderTargetData, 3) { return read_target_data(host_or_null(ARG(1)), host_or_null(ARG(2)), 0); }
+COM_METHOD(dev, GetRenderTargetDataNative, 3) { return read_target_data(host_or_null(ARG(1)), host_or_null(ARG(2)), 1); }
 
 COM_METHOD(dev, GetFrontBufferData, 3)
 {
@@ -648,16 +728,16 @@ COM_METHOD(dev, CreateOffscreenPlainSurface, 7)
     return D3D_OK;
 }
 
-COM_METHOD(dev, SetRenderTarget, 3)
+static inline uint32_t api_set_render_target(d3d_device *d, uint32_t index, uint32_t surface)
 {
-    d3d_device *d = DEV;
-    uint32_t index = ARG(1);
-    if (index > 3 || (index == 0 && !ARG(2))) return D3DERR_INVALIDCALL;
-    d3d_surface *s = (d3d_surface *)host_or_null(ARG(2));
+    if (index > 3 || (index == 0 && !surface)) return D3DERR_INVALIDCALL;
+    d3d_surface *s = (d3d_surface *)host_or_null(surface);
     if (bind_surface(&d->rt[index], s)) d->fbo_dirty = 1;
     if (index == 0) set_default_viewport(d, s);
     return D3D_OK;
 }
+
+COM_METHOD(dev, SetRenderTarget, 3) { return api_set_render_target(DEV, ARG(1), ARG(2)); }
 
 COM_METHOD(dev, GetRenderTarget, 3)
 {
@@ -670,12 +750,13 @@ COM_METHOD(dev, GetRenderTarget, 3)
     return D3D_OK;
 }
 
-COM_METHOD(dev, SetDepthStencilSurface, 2)
+static inline uint32_t api_set_depth_surface(d3d_device *d, uint32_t surface)
 {
-    d3d_device *d = DEV;
-    if (bind_surface(&d->ds, (d3d_surface *)host_or_null(ARG(1)))) d->fbo_dirty = 1;
+    if (bind_surface(&d->ds, (d3d_surface *)host_or_null(surface))) d->fbo_dirty = 1;
     return D3D_OK;
 }
+
+COM_METHOD(dev, SetDepthStencilSurface, 2) { return api_set_depth_surface(DEV, ARG(1)); }
 
 COM_METHOD(dev, GetDepthStencilSurface, 2)
 {
@@ -752,15 +833,25 @@ COM_METHOD(dev, MultiplyTransform, 3)
     return D3D_OK;
 }
 
+static void api_set_viewport(d3d_device *d, const uint32_t vp[6])
+{
+    d3d_state *s = target_state(d);
+    if (memcmp(s->viewport, vp, sizeof s->viewport)) {
+        memcpy(s->viewport, vp, sizeof s->viewport);
+        DIRTY(d, s->viewport);
+    }
+    if (memcmp(s->viewport_z, vp + 4, sizeof s->viewport_z)) {
+        memcpy(s->viewport_z, vp + 4, sizeof s->viewport_z);
+        DIRTY(d, s->viewport_z);
+    }
+    if (d->recording) d->recording->rec_viewport = 1;
+}
+
 COM_METHOD(dev, SetViewport, 2)
 {
-    d3d_device *d = DEV;
-    d3d_state *s = target_state(d);
-    uint32_t vp = ARG(1);
-    for (int i = 0; i < 4; ++i) s->viewport[i] = MEM32(vp + 4u * (uint32_t)i);
-    memcpy(s->viewport_z, GPTR(vp + 16), 8);
-    DIRTY(d, s->viewport); DIRTY(d, s->viewport_z);
-    if (d->recording) d->recording->rec_viewport = 1;
+    uint32_t vp[6];
+    memcpy(vp, GPTR(ARG(1)), sizeof vp);
+    api_set_viewport(DEV, vp);
     return D3D_OK;
 }
 
@@ -847,33 +938,20 @@ static int sampler_slot(uint32_t sampler)
 }
 
 static uint32_t bound_texture[20], bound_stream[16], bound_indices, bound_decl, bound_vs, bound_ps;
+#define RHI_STATE_DEVICE
+#include "rhi_state.inc"
+
 #define BOUND_UNKNOWN UINT32_MAX    /* never a guest object: the next bind of the slot takes the full path */
+static void rhi_shader_invalidate_bindings(void)
+{ bound_decl = bound_vs = bound_ps = BOUND_UNKNOWN; }
+
 static void bound_clear(void)       /* every slot NULL (device created or reset) */
 {
+    rhi_states_reset();
+    memset(&rhi_producer, 0, sizeof rhi_producer);
     memset(bound_texture, 0, sizeof bound_texture);
     memset(bound_stream, 0, sizeof bound_stream);
     bound_indices = bound_decl = bound_vs = bound_ps = 0;
-}
-
-/* A large constant array can change only a few pieces: mark those in the copy's existing pass. */
-static inline void constants_copy(d3d_device *d, void *state, const void *guest, size_t bytes)
-{
-    uint8_t *x = (uint8_t *)state;
-    const uint8_t *y = (const uint8_t *)guest;
-    while (bytes) {
-        size_t n = 64u - (((uintptr_t)x - (uintptr_t)&d->st) & 63u);
-        if (n > bytes) n = bytes;
-        uint64_t differs = 0;
-        for (size_t i = 0; i < n; i += 8) {
-            uint64_t u, v;
-            memcpy(&u, x + i, 8);
-            memcpy(&v, y + i, 8);
-            differs |= u ^ v;
-            memcpy(x + i, &v, 8);
-        }
-        if (differs) d3d_rt_dirty(d, x, 1);    /* the whole chunk stays in this piece */
-        x += n; y += n; bytes -= n;
-    }
 }
 
 static inline uint32_t api_set_render_state(d3d_device *d, uint32_t state, uint32_t value)
@@ -885,6 +963,7 @@ static inline uint32_t api_set_render_state(d3d_device *d, uint32_t state, uint3
         return D3D_OK;
     }
     if (d->st.rs[state] != value) {
+        rhi_states_invalidate(d, state);
         d->st.rs[state] = value;
         DIRTY(d, d->st.rs[state]);
     }
@@ -901,10 +980,38 @@ static inline uint32_t api_set_texture(d3d_device *d, uint32_t sampler, uint32_t
         return D3D_OK;
     }
     if (bound_texture[slot] == texture) return D3D_OK;
+    rhi_states(d)->sampler[slot] = (RhiBinding){0};
     bind_ref(&d->st.textures[slot], host_or_null(texture));
     bound_texture[slot] = texture;
     DIRTY(d, d->st.textures[slot]);
     return D3D_OK;
+}
+
+static uint32_t api_set_texture_checked(d3d_device *d, uint32_t sampler, uint32_t guest)
+{
+    int slot = sampler_slot(sampler);
+    if (slot < 0 || (!d->recording && bound_texture[slot] == guest)) return api_set_texture(d, sampler, guest);
+    void **binding = d->recording ? &d->recording->state.textures[slot] : &d->st.textures[slot];
+    d3d_texture *expected = host_or_null(guest);
+    int refs = expected ? expected->com.refs + (*binding != expected) : 0;
+    uint32_t hr = api_set_texture(d, sampler, guest);
+    rhi_texture_check(!hr && *binding == expected && rhi_texture_resolve(guest) == expected &&
+        (!expected || expected->com.refs == refs));
+    return hr;
+}
+
+static uint32_t api_set_texture_traced(d3d_device *d, uint32_t sampler, uint32_t guest)
+{
+    int slot = sampler_slot(sampler);
+    if (slot >= 0 && !d->recording && bound_texture[slot] != guest) rhi_texture_event(RHI_TEX_BIND, 1);
+    return api_set_texture(d, sampler, guest);
+}
+
+static uint32_t api_set_texture_checked_traced(d3d_device *d, uint32_t sampler, uint32_t guest)
+{
+    int slot = sampler_slot(sampler);
+    if (slot >= 0 && !d->recording && bound_texture[slot] != guest) rhi_texture_event(RHI_TEX_BIND, 1);
+    return api_set_texture_checked(d, sampler, guest);
 }
 
 static inline uint32_t api_set_sampler_state(d3d_device *d, uint32_t sampler, uint32_t type, uint32_t value)
@@ -917,21 +1024,29 @@ static inline uint32_t api_set_sampler_state(d3d_device *d, uint32_t sampler, ui
         return D3D_OK;
     }
     if (d->st.ss[slot][type] != value) {
+        rhi_states(d)->sampler[slot] = (RhiBinding){0};
         d->st.ss[slot][type] = value;
         DIRTY(d, d->st.ss[slot][type]);
     }
     return D3D_OK;
 }
 
+static void rhi_native_bad_decl(void);
 static inline uint32_t api_set_vertex_declaration(d3d_device *d, uint32_t decl)
 {
-    if (d->recording) { d3d_ref_set(&d->recording->state.decl, host_or_null(decl)); d->recording->rec_decl = 1; return D3D_OK; }
+    void *object;
+    if (rhi_mode == 1 && rhi_shader_token_on()) {
+        object = decl ? rhi_shader_decl_payload(decl) : NULL;
+        if (decl && !object) { rhi_native_bad_decl(); return D3DERR_INVALIDCALL; }
+    } else object = host_or_null(decl);
+    if (d->recording) { d3d_ref_set(&d->recording->state.decl, object); d->recording->rec_decl = 1; return D3D_OK; }
     if (bound_decl != decl) {
-        bind_ref(&d->st.decl, host_or_null(decl));
+        rhi_states(d)->bss = 0;
+        bind_ref(&d->st.decl, object);
         bound_decl = decl;
         DIRTY(d, d->st.decl);
     }
-    if (d->st.fvf) { d->st.fvf = 0; DIRTY(d, d->st.fvf); }
+    if (d->st.fvf) { rhi_states(d)->bss = 0; d->st.fvf = 0; DIRTY(d, d->st.fvf); }
     return D3D_OK;
 }
 
@@ -939,6 +1054,7 @@ static inline uint32_t api_set_vertex_shader(d3d_device *d, uint32_t shader)
 {
     if (d->recording) { d3d_ref_set(&d->recording->state.vs, host_or_null(shader)); d->recording->rec_vs = 1; return D3D_OK; }
     if (bound_vs != shader) {
+        rhi_states(d)->bss = 0;
         bind_ref(&d->st.vs, host_or_null(shader));
         bound_vs = shader;
         DIRTY(d, d->st.vs);
@@ -950,6 +1066,7 @@ static inline uint32_t api_set_pixel_shader(d3d_device *d, uint32_t shader)
 {
     if (d->recording) { d3d_ref_set(&d->recording->state.ps, host_or_null(shader)); d->recording->rec_ps = 1; return D3D_OK; }
     if (bound_ps != shader) {
+        rhi_states(d)->bss = 0;
         bind_ref(&d->st.ps, host_or_null(shader));
         bound_ps = shader;
         DIRTY(d, d->st.ps);
@@ -961,14 +1078,16 @@ static inline uint32_t api_set_stream_source(d3d_device *d, uint32_t n, uint32_t
 {
     if (n >= 16) return D3DERR_INVALIDCALL;
     if (d->recording) {
-        d3d_ref_set(&d->recording->state.streams[n], host_or_null(buffer));
+        if (rhi_mode) rhi_buffer_ref_set(&d->recording->state.streams[n], rhi_buffer_resolve_slot(n, buffer)); else d3d_ref_set(&d->recording->state.streams[n], host_or_null(buffer));
         d->recording->state.stream_offset[n] = offset;
         d->recording->state.stream_stride[n] = stride;
-        d->recording->rec_stream[n] = 1;
+        d->recording->rec_stream[n] |= 2; /* source only; 1 is a predefined block (both) */
         return D3D_OK;
     }
     if (bound_stream[n] != buffer) {
-        bind_ref(&d->st.streams[n], host_or_null(buffer));
+        rhi_state_event(RHI_STATE_LOOKUP);
+        rhi_producer.streams[n] = rhi_refs_borrow(buffer, RHI_REF_VERTEX);
+        if (rhi_mode) rhi_buffer_ref_set(&d->st.streams[n], rhi_buffer_resolve_slot(n, buffer)); else bind_ref(&d->st.streams[n], host_or_null(buffer));
         bound_stream[n] = buffer;
         DIRTY(d, d->st.streams[n]);
     }
@@ -980,46 +1099,56 @@ static inline uint32_t api_set_stream_source(d3d_device *d, uint32_t n, uint32_t
 static inline uint32_t api_set_stream_source_freq(d3d_device *d, uint32_t n, uint32_t divider)
 {
     if (n >= 16) return D3DERR_INVALIDCALL;
-    if (d->recording) { d->recording->state.stream_freq[n] = divider; return D3D_OK; }
+    if (d->recording) {
+        d->recording->state.stream_freq[n] = divider;
+        d->recording->rec_stream[n] |= 4;
+        return D3D_OK;
+    }
     if (d->st.stream_freq[n] != divider) { d->st.stream_freq[n] = divider; DIRTY(d, d->st.stream_freq[n]); }
     return D3D_OK;
 }
 
 static inline uint32_t api_set_indices(d3d_device *d, uint32_t buffer)
 {
-    if (d->recording) { d3d_ref_set(&d->recording->state.indices, host_or_null(buffer)); d->recording->rec_indices = 1; return D3D_OK; }
+    if (d->recording) { if (rhi_mode) rhi_buffer_ref_set(&d->recording->state.indices, rhi_buffer_resolve(buffer)); else d3d_ref_set(&d->recording->state.indices, host_or_null(buffer)); d->recording->rec_indices = 1; return D3D_OK; }
     if (bound_indices != buffer) {
-        bind_ref(&d->st.indices, host_or_null(buffer));
+        rhi_state_event(RHI_STATE_LOOKUP);
+        rhi_producer.indices = rhi_refs_borrow(buffer, RHI_REF_INDEX);
+        if (rhi_mode) rhi_buffer_ref_set(&d->st.indices, rhi_buffer_resolve(buffer)); else bind_ref(&d->st.indices, host_or_null(buffer));
         bound_indices = buffer;
         DIRTY(d, d->st.indices);
     }
     return D3D_OK;
 }
 
-/* Set*ShaderConstantF: start + count is checked in 32 bits, as before. */
-static inline uint32_t api_set_vs_constants(d3d_device *d, uint32_t start, uint32_t data, uint32_t count)
+/* COM, native RHI and D3DX share recording and canonical publication. The
+ * source is host memory; recording owns a copy without touching live bytes. */
+uint32_t d3d_set_constants(d3d_device *d, unsigned bank, unsigned start,
+    unsigned count, const void *source)
 {
-    d3d_state *s = target_state(d);
-    if (start + count > 256) return D3DERR_INVALIDCALL;
+    if (bank >= 6) return D3DERR_INVALIDCALL;
+    unsigned limit = rhi_constant_limit(bank), width = rhi_constant_width(bank);
+    if (__builtin_expect(rhi_trace_enabled, 0)) rhi_constants_count_set((uint64_t)count * width, 0);
+    if (start > limit || count > limit - start) return D3DERR_INVALIDCALL;
     if (d->recording) {
-        memcpy(&s->vs_f[start], GPTR(data), (size_t)count * 16);
-        for (uint32_t i = 0; i < count; ++i) d->recording->rec_vs_f[start + i] = 1;
-    } else constants_copy(d, &s->vs_f[start], GPTR(data), (size_t)count * 16);
-    d->constants_dirty = 1;
+        d3d_stateblock *sb = d->recording;
+        uint8_t *flags[] = {sb->rec_vs_f, sb->rec_vs_i, sb->rec_vs_b,
+            sb->rec_ps_f, sb->rec_ps_i, sb->rec_ps_b};
+        void *dst = (uint8_t *)&sb->state.constants + rhi_constant_offset(bank) + start * width;
+        memcpy(dst, source, (size_t)count * width);
+        memset(flags[bank] + start, 1, count);
+        d->constants_dirty = 1;
+    } else if (rhi_constants_write(d->constants, bank, start, count, source, RHI_CONSTANT_CHANGE))
+        d->constants_dirty = 1;
     return D3D_OK;
 }
 
+/* Both guest COM and native RHI publish the rounded D3D register span. */
+static inline uint32_t api_set_vs_constants(d3d_device *d, uint32_t start, uint32_t data, uint32_t count)
+{ return d3d_set_constants(d, 0, start, count, GPTR(data)); }
+
 static inline uint32_t api_set_ps_constants(d3d_device *d, uint32_t start, uint32_t data, uint32_t count)
-{
-    d3d_state *s = target_state(d);
-    if (start + count > 224) return D3DERR_INVALIDCALL;
-    if (d->recording) {
-        memcpy(&s->ps_f[start], GPTR(data), (size_t)count * 16);
-        for (uint32_t i = 0; i < count; ++i) d->recording->rec_ps_f[start + i] = 1;
-    } else constants_copy(d, &s->ps_f[start], GPTR(data), (size_t)count * 16);
-    d->constants_dirty = 1;
-    return D3D_OK;
-}
+{ return d3d_set_constants(d, 3, start, count, GPTR(data)); }
 
 COM_METHOD(dev, SetRenderState, 3) { return api_set_render_state(DEV, ARG(1), ARG(2)); }
 
@@ -1051,9 +1180,39 @@ void d3d_bound_check(d3d_device *d)
 uint32_t d3d_stateblock_create(d3d_device *dev, uint32_t type);
 void d3d_stateblock_capture(d3d_stateblock *sb);
 
+/* rec_stream: bit 0 predefined (source+frequency), bit 1 recorded source,
+ * bit 2 recorded frequency. The resource adapter remains the common capture
+ * for other categories; mask unrecorded stream halves before calling it. */
+static void rhi_stateblock_capture(d3d_stateblock *sb)
+{
+    uint8_t flags[16]; uint32_t frequencies[16];
+    memcpy(flags, sb->rec_stream, sizeof flags);
+    memcpy(frequencies, sb->state.stream_freq, sizeof frequencies);
+    for (unsigned i = 0; i < 16; ++i) sb->rec_stream[i] = !!(flags[i] & 3);
+    d3d_stateblock_capture(sb);
+    memcpy(sb->rec_stream, flags, sizeof flags);
+    for (unsigned i = 0; i < 16; ++i)
+        sb->state.stream_freq[i] = flags[i] & 5 ? sb->dev->st.stream_freq[i] : frequencies[i];
+}
+COM_METHOD(rhi_sb, Capture, 1)
+{
+    rhi_stateblock_capture((d3d_stateblock *)void_com_host(ARG(0)));
+    return D3D_OK;
+}
+static void rhi_stateblock_capture_install(uint32_t guest)
+{
+    if (!guest) return;
+    const void_com_object *sb = void_com_host(guest);
+    /* One shared class/vtable. Dispatch replaces only Capture, a cold COM op. */
+    static uint32_t installed;
+    uint32_t va = MEM32(sb->cls->vtable + 4 * 4);
+    if (va != installed) { void_dispatch_add(va, rhi_sb_Capture); installed = va; }
+}
+
 COM_METHOD(dev, CreateStateBlock, 3)
 {
     uint32_t sb = d3d_stateblock_create(DEV, ARG(1));
+    rhi_stateblock_capture_install(sb);
     MEM32(ARG(2)) = sb;
     return sb ? D3D_OK : D3DERR_INVALIDCALL;
 }
@@ -1063,6 +1222,7 @@ COM_METHOD(dev, BeginStateBlock, 1)
     d3d_device *d = DEV;
     if (d->recording) return D3DERR_INVALIDCALL;
     uint32_t guest = d3d_stateblock_create(d, 0);   /* empty: records nothing yet */
+    rhi_stateblock_capture_install(guest);
     d->recording = (d3d_stateblock *)void_com_host(guest);
     /* Values start from the device's (only recorded items are applied);
      * object slots start empty: the block holds references only on the
@@ -1096,18 +1256,34 @@ COM_METHOD(dev, GetTexture, 3)
     MEM32(ARG(2)) = t ? t->guest : 0;
     return D3D_OK;
 }
-
-COM_METHOD(dev, SetTexture, 3)
+COM_METHOD(dev, GetTextureChecked, 3)
 {
-    d3d_device *d = DEV;
+    int slot = sampler_slot(ARG(1));
+    void_com_object *t = slot >= 0 ? (void_com_object *)DEV->st.textures[slot] : NULL;
+    int refs = t ? t->refs : 0;
+    uint32_t hr = dev_GetTexture_impl();
+    uint32_t guest = MEM32(ARG(2));
+    rhi_texture_check(!hr && (t ? guest == t->guest && t->refs == refs + 1 &&
+        rhi_texture_resolve(guest) == (d3d_texture *)t : !guest));
+    return hr;
+}
+
+static void texture_bind_log(d3d_device *d)
+{
     if (d3d_trace_active()) {
         int slot = sampler_slot(ARG(1));
         d3d_texture *t = (d3d_texture *)host_or_null(ARG(2));
         void_log("[trace] SetTexture(%u -> slot %d, %08X: %ux%u fmt %u)%s", ARG(1), slot, ARG(2), t ? t->width : 0,
             t ? t->height : 0, t ? t->format : 0, d->recording ? " recording" : "");
     }
-    return api_set_texture(d, ARG(1), ARG(2));
 }
+#define TEXTURE_BIND_METHOD(method, route) \
+    COM_METHOD(dev, method, 3) { d3d_device *d = DEV; texture_bind_log(d); return route(d, ARG(1), ARG(2)); }
+TEXTURE_BIND_METHOD(SetTexture, api_set_texture)
+TEXTURE_BIND_METHOD(SetTextureChecked, api_set_texture_checked)
+TEXTURE_BIND_METHOD(SetTextureTraced, api_set_texture_traced)
+TEXTURE_BIND_METHOD(SetTextureCheckedTraced, api_set_texture_checked_traced)
+#undef TEXTURE_BIND_METHOD
 
 COM_METHOD(dev, GetTextureStageState, 4)
 {
@@ -1140,15 +1316,22 @@ COM_METHOD(dev, GetPaletteEntries, 3) { return D3DERR_INVALIDCALL; }
 COM_METHOD(dev, SetCurrentTexturePalette, 2) { return D3D_OK; }
 COM_METHOD(dev, GetCurrentTexturePalette, 2) { MEM32(ARG(1)) = 0; return D3D_OK; }
 
+static void api_set_scissor(d3d_device *d, const uint32_t rect[4])
+{
+    d3d_state *s = target_state(d);
+    uint32_t scissor[] = {rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]};
+    if (memcmp(s->scissor, scissor, sizeof scissor)) {
+        memcpy(s->scissor, scissor, sizeof scissor);
+        DIRTY(d, s->scissor);
+    }
+    if (d->recording) d->recording->rec_scissor = 1;
+}
+
 COM_METHOD(dev, SetScissorRect, 2)
 {
-    d3d_device *d = DEV;
-    d3d_state *s = target_state(d);
-    uint32_t r = ARG(1);
-    s->scissor[0] = MEM32(r); s->scissor[1] = MEM32(r + 4);
-    s->scissor[2] = MEM32(r + 8) - MEM32(r); s->scissor[3] = MEM32(r + 12) - MEM32(r + 4);
-    DIRTY(d, s->scissor);
-    if (d->recording) d->recording->rec_scissor = 1;
+    uint32_t rect[4];
+    memcpy(rect, GPTR(ARG(1)), sizeof rect);
+    api_set_scissor(DEV, rect);
     return D3D_OK;
 }
 
@@ -1169,7 +1352,6 @@ static void dev_GetNPatchMode(void) { g_st[0] = 0.0; fp_push_impl(g_st, &g_fp_to
 
 /* ----------------------------------------------------------------- draws */
 /* The native RHI's mode (rhi_native.inc) and, for its check, what the COM draw methods last did. */
-static int rhi_mode;
 typedef struct { uint32_t primitive, base, min_index, start, count, indexed, hits; } rhi_draw_seen;
 static rhi_draw_seen rhi_seen_draw;
 
@@ -1192,6 +1374,7 @@ COM_METHOD(dev, DrawPrimitive, 4)
     uint32_t primitive = ARG(1), start = ARG(2), count = ARG(3);
     if (__builtin_expect(rhi_mode == 2, 0)) rhi_seen_draw = (rhi_draw_seen){ primitive, 0, 0, start, count, 0, rhi_seen_draw.hits + 1 };
     if (!count) return D3D_OK;
+    if (rhi_mode && !rhi_buffer_bindings_unlocked(d, 0)) return D3DERR_INVALIDCALL;
     d3d_gl_draw(d, primitive, start, vertex_count_for(primitive, count), count, 0, 0, 0, 0, NULL, 0, NULL, 0);
     return D3D_OK;
 }
@@ -1202,8 +1385,9 @@ COM_METHOD(dev, DrawIndexedPrimitive, 7)
     uint32_t primitive = ARG(1), base = ARG(2), min_index = ARG(3), vertices = ARG(4), start_index = ARG(5), count = ARG(6);
     if (__builtin_expect(rhi_mode == 2, 0))
         rhi_seen_draw = (rhi_draw_seen){ primitive, base, min_index, start_index, count, 1, rhi_seen_draw.hits + 1 };
+    if (__builtin_expect(rhi_mode == 2, 0)) rhi_draw_compare_vertices(vertices);
     if (!count) return D3D_OK;
-    (void)vertices;
+    if (rhi_mode && !rhi_buffer_bindings_unlocked(d, 1)) return D3DERR_INVALIDCALL;
     d3d_gl_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 1, base, start_index, min_index, NULL, 0, NULL, 0);
     return D3D_OK;
 }
@@ -1211,8 +1395,9 @@ COM_METHOD(dev, DrawIndexedPrimitive, 7)
 /* UP resets the actual bindings even while a state block is being recorded. */
 static inline void unbind_up_stream(d3d_device *d)
 {
-    if (d->st.streams[0]) { bind_ref(&d->st.streams[0], NULL); DIRTY(d, d->st.streams[0]); }
+    if (d->st.streams[0]) { if (rhi_mode) rhi_buffer_ref_set(&d->st.streams[0], NULL); else bind_ref(&d->st.streams[0], NULL); DIRTY(d, d->st.streams[0]); }
     bound_stream[0] = 0;
+    rhi_producer.streams[0] = 0;
     if (d->st.stream_offset[0]) { d->st.stream_offset[0] = 0; DIRTY(d, d->st.stream_offset[0]); }
     if (d->st.stream_stride[0]) { d->st.stream_stride[0] = 0; DIRTY(d, d->st.stream_stride[0]); }
 }
@@ -1240,8 +1425,9 @@ static inline uint32_t api_draw_indexed_primitive_up(d3d_device *d, uint32_t dev
         d3d_gl_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 1, 0, 0, min_index, GPTR(data), stride,
             GPTR(indices), index_format == 102);
     unbind_up_stream(d);
-    if (d->st.indices) { bind_ref(&d->st.indices, NULL); DIRTY(d, d->st.indices); }
+    if (d->st.indices) { if (rhi_mode) rhi_buffer_ref_set(&d->st.indices, NULL); else bind_ref(&d->st.indices, NULL); DIRTY(d, d->st.indices); }
     bound_indices = 0;
+    rhi_producer.indices = 0;
     return D3D_OK;
 }
 
@@ -1267,7 +1453,10 @@ COM_METHOD(dev, ProcessVertices, 7) { void_log("[d3d9] ProcessVertices unsupport
 uint32_t d3d_decl_create(d3d_device *dev, uint32_t elements, uint32_t fvf);
 COM_METHOD(dev, CreateVertexDeclaration, 3)
 {
-    uint32_t decl = d3d_decl_create(DEV, ARG(1), 0);
+    d3d_device *d = DEV;
+    uint32_t decl;
+    if (rhi_mode == 1 && rhi_shader_token_on()) decl = rhi_shader_decl_intern_elements(d, ARG(1));
+    else decl = d3d_decl_create(d, ARG(1), 0);
     MEM32(ARG(2)) = decl;
     return decl ? D3D_OK : D3DERR_INVALIDCALL;
 }
@@ -1278,8 +1467,10 @@ COM_METHOD(dev, GetVertexDeclaration, 2)
 {
     d3d_device *d = DEV;
     void_com_object *o = (void_com_object *)d->st.decl;
-    if (o) void_com_addref(o);
-    MEM32(ARG(1)) = o ? o->guest : 0;
+    d3d_object_ref(o, 1);
+    uint32_t guest = o ? o->guest : 0;
+    if (guest && rhi_mode == 1 && rhi_shader_token_on() && rhi_shader_decl_known(guest + 4)) guest += 4;
+    MEM32(ARG(1)) = guest;
     return D3D_OK;
 }
 
@@ -1294,9 +1485,11 @@ static void *fvf_declaration(d3d_device *d, uint32_t fvf)
     uint32_t guest = 0;
     for (int i = 0; i < fvf_decl_count; ++i) if (fvf_decls[i].fvf == fvf) guest = fvf_decls[i].guest;
     if (!guest) {
-        guest = d3d_decl_create(d, 0, fvf);
+        if (rhi_mode == 1 && rhi_shader_token_on()) guest = rhi_shader_decl_intern_fvf(d, fvf);
+        else guest = d3d_decl_create(d, 0, fvf);
+        if (!guest) return NULL;
         int slot = fvf_decl_count < 64 ? fvf_decl_count++ : 0;
-        if (fvf_decls[slot].guest) void_com_release((void_com_object *)void_com_host(fvf_decls[slot].guest));
+        if (fvf_decls[slot].guest) d3d_object_ref(void_com_host(fvf_decls[slot].guest), -1);
         fvf_decls[slot].fvf = fvf;
         fvf_decls[slot].guest = guest;
     }
@@ -1321,6 +1514,7 @@ COM_METHOD(dev, SetFVF, 2)
     DIRTY(d, d->st.fvf);
     if (!fvf) return D3D_OK;
     bind_ref(&d->st.decl, fvf_declaration(d, fvf));
+    rhi_states(d)->bss = 0;
     bound_decl = BOUND_UNKNOWN;
     DIRTY(d, d->st.decl);
     return D3D_OK;
@@ -1333,6 +1527,7 @@ COM_METHOD(dev, CreateVertexShader, 3)
     d3d_shader *s = d3d_shader_create(DEV, 0, ARG(1));
     if (!s) { MEM32(ARG(2)) = 0; return D3DERR_INVALIDCALL; }
     MEM32(ARG(2)) = d3d_wrap_shader(s);
+    if (__builtin_expect(rhi_trace_enabled, 0)) rhi_trace_shader_register(&s->com);
     return D3D_OK;
 }
 
@@ -1346,15 +1541,8 @@ COM_METHOD(dev, GetVertexShader, 2)
     return D3D_OK;
 }
 
-extern uint32_t d3d_constant_generation;
-#define CONST_SET(field, rec, limit, width) do { \
-    d3d_device *d = DEV; d3d_state *s = target_state(d); \
-    uint32_t start = ARG(1), data = ARG(2), count = ARG(3); \
-    if (start + count > (limit)) return D3DERR_INVALIDCALL; \
-    memcpy(&s->field[start], GPTR(data), (size_t)count * (width)); \
-    d3d_rt_dirty(d, &s->field[start], (size_t)count * (width)); \
-    if (d->recording) for (uint32_t i = 0; i < count; ++i) d->recording->rec[start + i] = 1; \
-    d->constants_dirty = 1; return D3D_OK; } while (0)
+#define CONST_SET(field, rec, limit, width, bank) do { \
+    return d3d_set_constants(DEV, bank, ARG(1), ARG(3), GPTR(ARG(2))); } while (0)
 #define CONST_GET(field, limit, width) do { \
     d3d_device *d = DEV; uint32_t start = ARG(1), data = ARG(2), count = ARG(3); \
     if (start + count > (limit)) return D3DERR_INVALIDCALL; \
@@ -1362,9 +1550,9 @@ extern uint32_t d3d_constant_generation;
 
 COM_METHOD(dev, SetVertexShaderConstantF, 4) { return api_set_vs_constants(DEV, ARG(1), ARG(2), ARG(3)); }
 COM_METHOD(dev, GetVertexShaderConstantF, 4) { CONST_GET(vs_f, 256, 16); }
-COM_METHOD(dev, SetVertexShaderConstantI, 4) { CONST_SET(vs_i, rec_vs_i, 16, 16); }
+COM_METHOD(dev, SetVertexShaderConstantI, 4) { CONST_SET(vs_i, rec_vs_i, 16, 16, 1); }
 COM_METHOD(dev, GetVertexShaderConstantI, 4) { CONST_GET(vs_i, 16, 16); }
-COM_METHOD(dev, SetVertexShaderConstantB, 4) { CONST_SET(vs_b, rec_vs_b, 16, 4); }
+COM_METHOD(dev, SetVertexShaderConstantB, 4) { CONST_SET(vs_b, rec_vs_b, 16, 4, 2); }
 COM_METHOD(dev, GetVertexShaderConstantB, 4) { CONST_GET(vs_b, 16, 4); }
 
 COM_METHOD(dev, SetStreamSource, 5) { return api_set_stream_source(DEV, ARG(1), ARG(2), ARG(3), ARG(4)); }
@@ -1375,7 +1563,7 @@ COM_METHOD(dev, GetStreamSource, 5)
     uint32_t n = ARG(1);
     if (n >= 16) return D3DERR_INVALIDCALL;
     void_com_object *o = (void_com_object *)d->st.streams[n];
-    if (o) void_com_addref(o);
+    if (o) { if (rhi_mode) rhi_buffer_object_addref(o); else void_com_addref(o); }
     MEM32(ARG(2)) = o ? o->guest : 0;
     MEM32(ARG(3)) = d->st.stream_offset[n];
     MEM32(ARG(4)) = d->st.stream_stride[n];
@@ -1390,7 +1578,7 @@ COM_METHOD(dev, SetIndices, 2) { return api_set_indices(DEV, ARG(1)); }
 COM_METHOD(dev, GetIndices, 2)
 {
     void_com_object *o = (void_com_object *)DEV->st.indices;
-    if (o) void_com_addref(o);
+    if (o) { if (rhi_mode) rhi_buffer_object_addref(o); else void_com_addref(o); }
     MEM32(ARG(1)) = o ? o->guest : 0;
     return D3D_OK;
 }
@@ -1406,6 +1594,7 @@ COM_METHOD(dev, CreatePixelShader, 3)
     d3d_shader *s = d3d_shader_create(DEV, 1, ARG(1));
     if (!s) { MEM32(ARG(2)) = 0; return D3DERR_INVALIDCALL; }
     MEM32(ARG(2)) = d3d_wrap_shader(s);
+    if (__builtin_expect(rhi_trace_enabled, 0)) rhi_trace_shader_register(&s->com);
     return D3D_OK;
 }
 
@@ -1430,9 +1619,9 @@ COM_METHOD(dev, SetPixelShaderConstantF, 4)
     return api_set_ps_constants(DEV, ARG(1), ARG(2), ARG(3));
 }
 COM_METHOD(dev, GetPixelShaderConstantF, 4) { CONST_GET(ps_f, 224, 16); }
-COM_METHOD(dev, SetPixelShaderConstantI, 4) { CONST_SET(ps_i, rec_ps_i, 16, 16); }
+COM_METHOD(dev, SetPixelShaderConstantI, 4) { CONST_SET(ps_i, rec_ps_i, 16, 16, 4); }
 COM_METHOD(dev, GetPixelShaderConstantI, 4) { CONST_GET(ps_i, 16, 16); }
-COM_METHOD(dev, SetPixelShaderConstantB, 4) { CONST_SET(ps_b, rec_ps_b, 16, 4); }
+COM_METHOD(dev, SetPixelShaderConstantB, 4) { CONST_SET(ps_b, rec_ps_b, 16, 4, 5); }
 COM_METHOD(dev, GetPixelShaderConstantB, 4) { CONST_GET(ps_b, 16, 4); }
 
 COM_METHOD(dev, DrawRectPatch, 4) { return D3DERR_INVALIDCALL; }
@@ -1452,7 +1641,7 @@ COM_METHOD(dev, CreateQuery, 3)
     return D3D_OK;
 }
 
-static const void_fn device_methods[119] = {
+static void_fn device_methods[119] = {
     dev_QueryInterface, dev_AddRef, dev_Release, dev_TestCooperativeLevel, dev_GetAvailableTextureMem,
     dev_EvictManagedResources, dev_GetDirect3D, dev_GetDeviceCaps, dev_GetDisplayMode, dev_GetCreationParameters,
     dev_SetCursorProperties, dev_SetCursorPosition, dev_ShowCursor, dev_CreateAdditionalSwapChain, dev_GetSwapChain,
@@ -1482,30 +1671,60 @@ static const void_fn device_methods[119] = {
 };
 static void_com_class device_class = { "IDirect3DDevice9", 119, device_methods, 0 };
 
+static void rhi_set_sampler_state_traced(void);
+void rhi_texture_device_trace(void)
+{
+    if (!rhi_mode) return;
+    rhi_texture_enable_trace();
+    device_methods[65] = rhi_mode == 2 ? dev_SetTextureCheckedTraced : dev_SetTextureTraced;
+    if (rhi_mode == 1) void_dispatch_add(0x01596C80u, rhi_set_sampler_state_traced);
+}
+
+static void configure_texture_device(int mode)
+{
+    rhi_texture_configure(mode);
+    if (!mode) return;
+    device_methods[30] = mode == 2 ? dev_UpdateSurfaceChecked : dev_UpdateSurfaceNative;
+    device_methods[31] = mode == 2 ? dev_UpdateTextureChecked : dev_UpdateTextureNative;
+    device_methods[32] = dev_GetRenderTargetDataNative;
+    if (mode == 2) {
+        device_methods[64] = dev_GetTextureChecked;
+        device_methods[65] = dev_SetTextureChecked;
+    }
+}
+
 uint32_t d3d_swapchain_create(d3d_device *dev);
 
 static void device_destroy(void_com_object *o)
 {
+    RHI_TRACE_EVENT("resource", o->cls->name, "destroy", 0);
     extern void void_postfx_reset(uint32_t);
     void_postfx_reset(o->guest);
     /* shortcut: external resources must be released first, add child-to-device lifetime references when needed. */
     d3d_device *d = (d3d_device *)o;
-    d3d_gl_device_destroy();
+    rhi_states_reset();
+    if (rhi_mode) rhi_shader_forget_device(d);
+    rhi_context_forget(d);
+    if (!d3d_vk_active) d3d_gl_device_destroy();
     if (d->recording) void_com_release(&d->recording->com);
     d3d_state_release(&d->st);
     for (int i = 0; i < 4; ++i) bind_surface(&d->rt[i], NULL);
     bind_surface(&d->ds, NULL);
-    if (d->backbuffer) void_com_release(&d->backbuffer->com);
-    if (d->auto_depth) void_com_release(&d->auto_depth->com);
-    if (d->swapchain) void_com_release((void_com_object *)void_com_host(d->swapchain));
+    if (d->backbuffer) rhi_release_object(&d->backbuffer->com);
+    if (d->auto_depth) rhi_release_object(&d->auto_depth->com);
+    if (d->swapchain) rhi_release_object((void_com_object *)rhi_guest_object(d->swapchain));
     for (int i = 0; i < fvf_decl_count; ++i)
-        void_com_release((void_com_object *)void_com_host(fvf_decls[i].guest));
+        rhi_release_object((void_com_object *)rhi_guest_object(fvf_decls[i].guest));
     memset(fvf_decls, 0, sizeof fvf_decls);
     fvf_decl_count = 0;
-    void_com_release((void_com_object *)void_com_host(d->d3d9));
+    void_com_release((void_com_object *)rhi_guest_object(d->d3d9));
+    if (d3d_vk_active) d3d_vk_shutdown();
+    if (rhi_mode) rhi_buffer_collect();
     if (g_d3d_device == d) g_d3d_device = NULL;
     free(d->gl);
     free(d);
+    if (__builtin_expect(rhi_trace_enabled, 0)) rhi_trace_finish();
+    rhi_boot_step(RHI_BOOT_DESTROY);
     void_log("[d3d9] device released");
 }
 
@@ -1517,8 +1736,10 @@ uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, ui
     int ready = d3d_gl_init();
     void_native_worker_affinity_end();
     if (!ready) return D3DERR_NOTAVAILABLE;
+    rhi_boot_step(RHI_BOOT_READY);
     d3d_device *dev = (d3d_device *)calloc(1, sizeof *dev);
     if (!dev) return D3DERR_OUTOFVIDEOMEMORY;
+    dev->constants = rhi_context_constants(dev, &dev->st.constants);
     dev->d3d9 = d3d9;
     dev->window = window;
     dev->behavior = behavior;
@@ -1536,6 +1757,7 @@ uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, ui
     if (!(behavior & 2u)) { g_fpu_cw &= (uint16_t)~0x0F00u; fp_cw_masks(g_fpu_cw); }
     g_d3d_device = dev;
     *out = void_com_wrap(&dev->com, &device_class, 0);
+    rhi_boot_step(RHI_BOOT_DEVICE);
     dev->com.destroy = device_destroy;
     void_com_addref((void_com_object *)void_com_host(d3d9));
     make_backbuffer(dev);
@@ -1545,7 +1767,108 @@ uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, ui
     set_default_viewport(dev, dev->backbuffer);
     d3d_rt_device_reset(dev);
     dev->swapchain = d3d_swapchain_create(dev);
+    rhi_boot_step(RHI_BOOT_COMPLETE);
     return D3D_OK;
+}
+
+/* Called from the update hook only when rhi-boot and rhi-token are both byte
+ * '1' and mode is 1. Same backend bring-up as CreateDevice, without
+ * Direct3DCreate9, the device COM wrap, or a COM swapchain. make_backbuffer
+ * still COM-wraps the backbuffer until slice 3. Selected-driver failure stays
+ * inside d3d_gl_init (no GLES/Vulkan substitute here). */
+static void rhi_boot_drain_nop(void *arg) { (void)arg; }
+
+uint32_t d3d_boot_open(uint32_t width, uint32_t height)
+{
+    if (g_d3d_device || rhi_boot_native_device) return D3DERR_NOTAVAILABLE;
+    void_native_worker_affinity_begin();
+    int ready = d3d_gl_init();
+    void_native_worker_affinity_end();
+    if (!ready) return D3DERR_NOTAVAILABLE;
+    rhi_boot_step(RHI_BOOT_READY);
+    d3d_device *dev = (d3d_device *)calloc(1, sizeof *dev);
+    if (!dev) return D3DERR_OUTOFVIDEOMEMORY;
+    dev->constants = rhi_context_constants(dev, &dev->st.constants);
+    dev->com.guest = 0;
+    dev->com.cls = &device_class;
+    dev->pp[0] = width;
+    dev->pp[1] = height;
+    dev->pp[2] = 22;
+    dev->pp[3] = 1;
+    dev->pp[8] = 1;
+    dev->pp[9] = 1;
+    dev->pp[10] = 75;
+    d3d_gl_set_present_interval(dev->pp[13]);
+    g_d3d_device = dev;
+    rhi_boot_native_device = dev;
+    rhi_boot_step(RHI_BOOT_DEVICE);
+    make_backbuffer(dev);
+    default_state(dev, &dev->st);
+    bound_clear();
+    set_default_viewport(dev, dev->backbuffer);
+    d3d_rt_device_reset(dev);
+    rhi_boot_step(RHI_BOOT_COMPLETE);
+    return D3D_OK;
+}
+
+uint32_t d3d_boot_reset(uint32_t width, uint32_t height)
+{
+    d3d_device *d = rhi_boot_native_device;
+    if (!d) return D3DERR_INVALIDCALL;
+    d->pp[0] = width;
+    d->pp[1] = height;
+    if (!d->pp[2]) d->pp[2] = 22;
+    make_backbuffer(d);
+    d3d_state_release(&d->st);
+    default_state(d, &d->st);
+    bound_clear();
+    set_default_viewport(d, d->backbuffer);
+    d3d_rt_device_reset(d);
+    rhi_query_cache_invalidate();
+    if (rhi_mode) rhi_buffer_collect();
+    rhi_boot_step(RHI_BOOT_RESET);
+    return D3D_OK;
+}
+
+void d3d_boot_frame(void)
+{
+    d3d_device *d = rhi_boot_native_device;
+    if (!d) return;
+    d3d_gl_present(d);
+    if (rhi_mode) rhi_buffer_collect();
+    ++d->frame;
+}
+
+void d3d_boot_close(void)
+{
+    d3d_device *d = rhi_boot_native_device;
+    if (!d) return;
+    rhi_boot_native_device = NULL;
+    /* Drain the queue, drop resources, stop the backend, then the leftover context. */
+    d3d_rt_flush();
+    d3d_rt_sync(rhi_boot_drain_nop, NULL);
+    extern void void_postfx_reset(uint32_t);
+    void_postfx_reset(d->com.guest);
+    rhi_states_reset();
+    if (rhi_mode) rhi_shader_forget_device(d);
+    if (d->recording) void_com_release(&d->recording->com);
+    d3d_state_release(&d->st);
+    for (int i = 0; i < 4; ++i) bind_surface(&d->rt[i], NULL);
+    bind_surface(&d->ds, NULL);
+    if (d->backbuffer) rhi_release_object(&d->backbuffer->com);
+    if (d->auto_depth) rhi_release_object(&d->auto_depth->com);
+    for (int i = 0; i < fvf_decl_count; ++i)
+        rhi_release_object((void_com_object *)rhi_guest_object(fvf_decls[i].guest));
+    memset(fvf_decls, 0, sizeof fvf_decls);
+    fvf_decl_count = 0;
+    if (rhi_mode) rhi_buffer_collect();
+    if (!d3d_vk_active) d3d_gl_device_destroy();
+    else d3d_vk_shutdown();
+    rhi_context_forget(d);
+    if (g_d3d_device == d) g_d3d_device = NULL;
+    free(d->gl);
+    free(d);
+    rhi_boot_step(RHI_BOOT_DESTROY);
 }
 
 /* Run through guest COM entries so the on-device check covers their stack ABI. */
@@ -1619,27 +1942,33 @@ void d3d_stateblock_apply(d3d_stateblock *sb)
 {
     d3d_device *d = sb->dev;
     d3d_state *s = &sb->state;
+    memset(rhi_states(d), 0, sizeof(RhiStateCache));
     FOR_FLAGS(i, sb->rec_rs, 256) { d->st.rs[i] = s->rs[i]; DIRTY(d, d->st.rs[i]); }
     FOR_FLAGS(i, &sb->rec_ss[0][0], 20 * 14) { d->st.ss[i / 14][i % 14] = s->ss[i / 14][i % 14]; DIRTY(d, d->st.ss[i / 14][i % 14]); }
     FOR_FLAGS(i, &sb->rec_tss[0][0], 8 * 33) { d->st.tss[i / 33][i % 33] = s->tss[i / 33][i % 33]; DIRTY(d, d->st.tss[i / 33][i % 33]); }
     FOR_FLAGS(i, sb->rec_tex, 20) { bind_ref(&d->st.textures[i], s->textures[i]); bound_texture[i] = BOUND_UNKNOWN; DIRTY(d, d->st.textures[i]); }
     FOR_FLAGS(i, sb->rec_stream, 16) {
-        bind_ref(&d->st.streams[i], s->streams[i]);
+        if (sb->rec_stream[i] & 3) {
+        if (rhi_mode) rhi_buffer_ref_set(&d->st.streams[i], s->streams[i]); else bind_ref(&d->st.streams[i], s->streams[i]);
         bound_stream[i] = BOUND_UNKNOWN;
+        rhi_producer.streams[i] = 0;
         d->st.stream_offset[i] = s->stream_offset[i];
         d->st.stream_stride[i] = s->stream_stride[i];
-        d->st.stream_freq[i] = s->stream_freq[i];
         DIRTY(d, d->st.streams[i]); DIRTY(d, d->st.stream_offset[i]); DIRTY(d, d->st.stream_stride[i]);
+        }
+        if (sb->rec_stream[i] & 5) {
+        d->st.stream_freq[i] = s->stream_freq[i];
         DIRTY(d, d->st.stream_freq[i]);
+        }
     }
     int constants = 0;   /* shader constants recorded: programs must upload again */
-    FOR_FLAGS(i, sb->rec_vs_f, 256) { memcpy(d->st.vs_f[i], s->vs_f[i], 16); DIRTY(d, d->st.vs_f[i]); constants = 1; }
-    FOR_FLAGS(i, sb->rec_ps_f, 224) { memcpy(d->st.ps_f[i], s->ps_f[i], 16); DIRTY(d, d->st.ps_f[i]); constants = 1; }
+    FOR_FLAGS(i, sb->rec_vs_f, 256) { rhi_constants_write(d->constants, 0, i, 1, s->vs_f[i], RHI_CONSTANT_CHANGE); constants = 1; }
+    FOR_FLAGS(i, sb->rec_ps_f, 224) { rhi_constants_write(d->constants, 3, i, 1, s->ps_f[i], RHI_CONSTANT_CHANGE); constants = 1; }
     for (int i = 0; i < 16; ++i) {
-        if (sb->rec_vs_i[i]) { memcpy(d->st.vs_i[i], s->vs_i[i], 16); DIRTY(d, d->st.vs_i[i]); constants = 1; }
-        if (sb->rec_ps_i[i]) { memcpy(d->st.ps_i[i], s->ps_i[i], 16); DIRTY(d, d->st.ps_i[i]); constants = 1; }
-        if (sb->rec_vs_b[i]) { d->st.vs_b[i] = s->vs_b[i]; DIRTY(d, d->st.vs_b[i]); constants = 1; }
-        if (sb->rec_ps_b[i]) { d->st.ps_b[i] = s->ps_b[i]; DIRTY(d, d->st.ps_b[i]); constants = 1; }
+        if (sb->rec_vs_i[i]) { rhi_constants_write(d->constants, 1, i, 1, s->vs_i[i], RHI_CONSTANT_CHANGE); constants = 1; }
+        if (sb->rec_ps_i[i]) { rhi_constants_write(d->constants, 4, i, 1, s->ps_i[i], RHI_CONSTANT_CHANGE); constants = 1; }
+        if (sb->rec_vs_b[i]) { rhi_constants_write(d->constants, 2, i, 1, &s->vs_b[i], RHI_CONSTANT_CHANGE); constants = 1; }
+        if (sb->rec_ps_b[i]) { rhi_constants_write(d->constants, 5, i, 1, &s->ps_b[i], RHI_CONSTANT_CHANGE); constants = 1; }
     }
     FOR_FLAGS(i, sb->rec_transform, 512) { memcpy(d->st.transforms[i], s->transforms[i], 64); DIRTY(d, d->st.transforms[i]); }
     if (sb->rec_viewport) {
@@ -1647,7 +1976,7 @@ void d3d_stateblock_apply(d3d_stateblock *sb)
         DIRTY(d, d->st.viewport); DIRTY(d, d->st.viewport_z);
     }
     if (sb->rec_scissor) { memcpy(d->st.scissor, s->scissor, 16); DIRTY(d, d->st.scissor); }
-    if (sb->rec_indices) { bind_ref(&d->st.indices, s->indices); bound_indices = BOUND_UNKNOWN; DIRTY(d, d->st.indices); }
+    if (sb->rec_indices) { if (rhi_mode) rhi_buffer_ref_set(&d->st.indices, s->indices); else bind_ref(&d->st.indices, s->indices); bound_indices = BOUND_UNKNOWN; rhi_producer.indices = 0; DIRTY(d, d->st.indices); }
     if (sb->rec_decl) { bind_ref(&d->st.decl, s->decl); bound_decl = BOUND_UNKNOWN; DIRTY(d, d->st.decl); }
     if (sb->rec_fvf) { d->st.fvf = s->fvf; DIRTY(d, d->st.fvf); }
     if (sb->rec_vs) { bind_ref(&d->st.vs, s->vs); bound_vs = BOUND_UNKNOWN; DIRTY(d, d->st.vs); }
@@ -1658,13 +1987,21 @@ void d3d_stateblock_apply(d3d_stateblock *sb)
         DIRTY(d, d->st.lights[i]); DIRTY(d, d->st.light_enable[i]);
     }
     for (int i = 0; i < 6; ++i) if (sb->rec_clip[i]) { memcpy(d->st.clip_planes[i], s->clip_planes[i], 16); DIRTY(d, d->st.clip_planes[i]); }
-    /* Constants reach the programs through the render thread's copy (it counts
-     * d3d_constant_generation as their pieces arrive). */
+    /* Constants use the same canonical publication path as individual setters. */
     if (constants) d->constants_dirty = 1;
 }
 
 /* ======================================== native FD3D9DynamicRHI state methods */
 #include "rhi_native.inc"
+#include "rhi_query.inc"
+/* resource.c owns rhi_guest_object. A second static inline conflicts with the extern. */
+#define RHI_GUEST_OBJECT_DEFINED
+#define RHI_BUFFER_HOOKS
+#include "rhi_buffer.inc"
+#undef RHI_BUFFER_HOOKS
+#define RHI_TEXTURE_HOOKS
+#include "rhi_texture.inc"
+#undef RHI_TEXTURE_HOOKS
 
 /* Read once before guest code runs (features.c). The literal VAs let tools/build_android.py's
  * host_overrides() keep the replaced bodies on the full call protocol. Mode 1 is the default;
@@ -1684,7 +2021,65 @@ void void_rhi_native_init(void)
         if (flip) { fclose(flip); rhi_flip = 1; void_log("[native-rhi] flip file present: path switchable at run time"); }
     }
     void_log("[native-rhi] D3D9 RHI state methods: mode %d", rhi_mode);
+    /* Literal VAs here also keep these ABI forwarding hooks on the builder's
+     * full-register protocol. Both entries are reached through guest vtables. */
+    void_dispatch_add(0x01592A90u, rhi_shadow_bss_create);
+    void_dispatch_add(0x01592BA0u, rhi_shadow_bss_destroy);
+    void_dispatch_add(0x01591440u, rhi_sampler_create);
+    void_dispatch_add(0x015915C0u, rhi_raster_create);
+    void_dispatch_add(0x015916E0u, rhi_depth_create);
+    void_dispatch_add(0x015917D0u, rhi_stencil_create);
+    void_dispatch_add(0x01591930u, rhi_blend_create);
+    void_dispatch_add(0x01591560u, rhi_sampler_destroy);
+    void_dispatch_add(0x01591680u, rhi_raster_destroy);
+    void_dispatch_add(0x01591770u, rhi_depth_destroy);
+    void_dispatch_add(0x015918D0u, rhi_stencil_destroy);
+    void_dispatch_add(0x01591A80u, rhi_blend_destroy);
+    configure_texture_device(rhi_mode);
     if (!rhi_mode) return;
+    void_dispatch_add(0x015938E0u, rhi_create_texture2d);
+    void_dispatch_add(0x01593F30u, rhi_create_shared_texture);
+    void_dispatch_add(0x01594070u, rhi_create_cube_texture);
+    void_dispatch_add(0x015933F0u, rhi_lock_texture2d);
+    void_dispatch_add(0x01593460u, rhi_unlock_texture2d);
+    void_dispatch_add(0x015934A0u, rhi_lock_cube_texture);
+    void_dispatch_add(0x01593500u, rhi_unlock_cube_texture);
+    void_dispatch_add(0x015941B0u, rhi_delete_texture2d);
+    void_dispatch_add(0x015941F0u, rhi_delete_cube_texture);
+    void_dispatch_add(0x01594230u, rhi_delete_shared_texture);
+    void_dispatch_add(0x0158D4D0u, rhi_base_texture_add);
+    void_dispatch_add(0x0158D4F0u, rhi_base_texture_remove);
+    void_dispatch_add(0x0158D520u, rhi_base_texture_count);
+    void_dispatch_add(0x0158D550u, rhi_2d_texture_add);
+    void_dispatch_add(0x0158D570u, rhi_2d_texture_remove);
+    void_dispatch_add(0x0158D5A0u, rhi_2d_texture_count);
+    void_dispatch_add(0x0158D5D0u, rhi_cube_texture_add);
+    void_dispatch_add(0x0158D5F0u, rhi_cube_texture_remove);
+    void_dispatch_add(0x0158D620u, rhi_cube_texture_count);
+    void_dispatch_add(0x0158D650u, rhi_shared_texture_add);
+    void_dispatch_add(0x0158D670u, rhi_shared_texture_remove);
+    void_dispatch_add(0x0158D6A0u, rhi_shared_texture_count);
+    void_dispatch_add(0x015912C0u, rhi_set_rasterizer_immediate);
+    void_dispatch_add(0x01590ED0u, rhi_create_query);
+    void_dispatch_add(0x01590C10u, rhi_reset_query);
+    void_dispatch_add(0x01590FA0u, rhi_get_query_result);
+    void_dispatch_add(0x01596700u, rhi_begin_query);
+    void_dispatch_add(0x01596730u, rhi_end_query);
+    void_dispatch_add(0x01592D30u, rhi_create_index_buffer);
+    void_dispatch_add(0x01592BE0u, rhi_lock_index_buffer);
+    void_dispatch_add(0x01592C70u, rhi_unlock_index_buffer);
+    void_dispatch_add(0x01593090u, rhi_create_vertex_buffer);
+    void_dispatch_add(0x01592F30u, rhi_lock_vertex_buffer);
+    void_dispatch_add(0x01592FD0u, rhi_unlock_vertex_buffer);
+    void_dispatch_add(0x0158D3D0u, rhi_vertex_buffer_addref);
+    void_dispatch_add(0x0158D3F0u, rhi_vertex_buffer_removeref);
+    void_dispatch_add(0x0158D410u, rhi_vertex_buffer_refcount);
+    void_dispatch_add(0x0158D350u, rhi_index_buffer_addref);
+    void_dispatch_add(0x0158D370u, rhi_index_buffer_removeref);
+    void_dispatch_add(0x0158D390u, rhi_index_buffer_refcount);
+    void_dispatch_add(0x0158D750u, rhi_query_addref);
+    void_dispatch_add(0x0158D770u, rhi_query_removeref);
+    void_dispatch_add(0x0158D790u, rhi_query_refcount);
     void_dispatch_add(0x01596C80u, rhi_set_sampler_state);
     void_dispatch_add(0x01596FD0u, rhi_set_blend_state);
     void_dispatch_add(0x01596EA0u, rhi_set_stencil_state);
@@ -1701,4 +2096,20 @@ void void_rhi_native_init(void)
     void_dispatch_add(0x01597840u, rhi_draw_primitive);
     void_dispatch_add(0x01597B50u, rhi_draw_primitive_up);
     void_dispatch_add(0x01597CD0u, rhi_draw_indexed_primitive_up);
+    void_dispatch_add(0x01596990u, rhi_set_viewport);
+    void_dispatch_add(0x01596A00u, rhi_set_scissor);
+    void_dispatch_add(0x015970E0u, rhi_set_render_target);
+    rhi_shader_activate();
 }
+
+/* rhi_boot.inc writes the SetDepthBoundsTest slots, then asks this to drop
+ * the cached state block and mark the render-thread copy. state >= 256 is a
+ * clip plane: the COM setter dirties it and does not invalidate a group. */
+void rhi_boot_depth_publish(d3d_device *d, const void *addr, uint32_t n, unsigned state)
+{
+    if (state < 256u) rhi_states_invalidate(d, state);
+    d3d_rt_dirty(d, addr, n);
+}
+
+#define RHI_TRACE_IMPLEMENTATION
+#include "rhi_trace.inc"

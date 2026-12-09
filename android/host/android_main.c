@@ -4,6 +4,10 @@
 #include "host.h"
 #include "input.h"
 #include <aaudio/AAudio.h>
+#ifdef __ANDROID__
+#include <android/api-level.h>
+#include <android/asset_manager_jni.h>
+#endif
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <errno.h>
@@ -26,14 +30,82 @@ static int game_result = INT_MIN, frame_ready;
 static uint64_t pause_state;
 static float pointer_remainder_x, pointer_remainder_y;
 static char game_dir[1024], data_dir[1024];
+#ifdef UT3_PGO_GENERATE
+/* Suppress compiler-rt's automatic startup/exit file; Android dumps explicitly. */
+int __llvm_profile_runtime = 0;
+extern void __llvm_profile_set_filename(const char *);
+extern int __llvm_profile_write_file(void);
+static pthread_mutex_t pgo_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned pgo_sequence;
+__attribute__((no_profile_instrument_function))
+static int pgo_dump(void)
+{
+    int saved_errno = errno, ok = 0;
+    pthread_mutex_lock(&pgo_lock);
+    if (data_dir[0]) {
+        char path[1200];
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        int n = snprintf(path, sizeof path, "%s/ut3-%ld-%lld-%ld-%u.profraw",
+                         data_dir, (long)getpid(), (long long)now.tv_sec, now.tv_nsec, ++pgo_sequence);
+        if (n > 0 && n < (int)sizeof path) {
+            __llvm_profile_set_filename(path);
+            int error = __llvm_profile_write_file();
+            struct stat st;
+            if (!error && !stat(path, &st) && st.st_size > 0) {
+                void_log("[pgo] wrote %s %lld", path, (long long)st.st_size);
+                ok = 1;
+            } else void_log("[pgo] write failed %s (%d)", path, error);
+        }
+    }
+    pthread_mutex_unlock(&pgo_lock);
+    errno = saved_errno;
+    return ok;
+}
+__attribute__((no_profile_instrument_function))
+static void *pgo_poll(void *unused)
+{
+    (void)unused;
+    char trigger[1100];
+    snprintf(trigger, sizeof trigger, "%s/pgo-dump", data_dir);
+    for (;;) {
+        sleep(1);
+        struct stat st;
+        if (!lstat(trigger, &st) && S_ISREG(st.st_mode) && pgo_dump()) unlink(trigger);
+    }
+    return NULL;
+}
+#endif
 static JavaVM *crypto_vm;
 static jclass crypto_class;
 static jmethodID crypto_transform, crypto_adapter_mac;
 extern void ut3_openal_pause(int paused) __attribute__((weak));
+extern void ut3_openal_recover(void) __attribute__((weak));
 extern void ut3_openal_log_stats(void) __attribute__((weak));
 extern void ut3_adpf_cancel(int blocked);
 extern void ut3_adpf_thread_close(void);
 extern void ut3_adpf_set_target(int fps);
+
+#ifdef __ANDROID__
+static AAssetManager *apk_assets;
+
+int void_android_open_asset_fd(const char *name, int64_t *offset, int64_t *length)
+{
+    if (!apk_assets) return -1;
+    AAsset *asset = AAssetManager_open(apk_assets, name, AASSET_MODE_RANDOM);
+    if (!asset) return -1;
+    off64_t begin, bytes;
+    int fd = AAsset_openFileDescriptor64(asset, &begin, &bytes);
+    AAsset_close(asset);
+    if (fd >= 0) {
+        *offset = begin;
+        *length = bytes;
+    } else {
+        void_log("[shaders] cannot open uncompressed APK asset %s", name);
+    }
+    return fd;
+}
+#endif
 
 static int crypto_exception(JNIEnv *env)
 {
@@ -178,7 +250,7 @@ static uint64_t frame_intervals;
 void void_android_frame_presented(void)
 {
     __atomic_store_n(&frame_ready, 1, __ATOMIC_RELEASE);
-    static uint64_t last_audio_stats, last_present;
+    static uint64_t last_audio_recovery, last_audio_stats, last_present;
     uint64_t now = void_monotonic_ns();
     if (last_present) {
         uint64_t us = (now - last_present) / 1000u, n = __atomic_load_n(&frame_intervals, __ATOMIC_RELAXED);
@@ -186,6 +258,10 @@ void void_android_frame_presented(void)
         __atomic_store_n(&frame_intervals, n + 1, __ATOMIC_RELEASE);
     }
     last_present = now;
+    if (ut3_openal_recover && now - last_audio_recovery >= UINT64_C(500000000)) {
+        last_audio_recovery = now;
+        ut3_openal_recover();
+    }
     if (ut3_openal_log_stats && now - last_audio_stats >= UINT64_C(5000000000)) {
         last_audio_stats = now;
         ut3_openal_log_stats();
@@ -214,6 +290,46 @@ JNIEXPORT jstring JNICALL Java_org_ut3_port_GameActivity_nativeGpuStrings(JNIEnv
     /* GL strings are ASCII; anything else would not be modified UTF-8 for NewStringUTF. */
     for (char *c = text; *c; ++c) if ((unsigned char)*c >= 0x80) *c = '?';
     return (*env)->NewStringUTF(env, text);
+}
+
+/* The selected renderer could not start or lost its GPU device (rhi_vulkan.c ut3_renderer_failed, after the
+ * launcher's native record; `recorded`: it was written). GameActivity.onRendererFailed opens the launcher, which
+ * offers its next renderer, and ends the process; no other renderer takes over. Returns only when Java cannot be
+ * reached (the caller then exits; the launcher shows the offer when it is opened next). */
+static jclass game_class;   /* GameActivity, kept by nativeStart */
+
+void void_android_renderer_failed(const char *reason, int device_lost, int recorded)
+{
+    jclass type = __atomic_load_n(&game_class, __ATOMIC_ACQUIRE);
+    if (!crypto_vm || !type) return;
+    JNIEnv *env = NULL;
+    jint state = (*crypto_vm)->GetEnv(crypto_vm, (void **)&env, JNI_VERSION_1_6);
+    if (state == JNI_EDETACHED && (*crypto_vm)->AttachCurrentThread(crypto_vm, &env, NULL) != JNI_OK) return;
+    if (!env) return;
+    char text[512];
+    size_t n = 0;   /* the reasons are ASCII; NewStringUTF wants modified UTF-8 */
+    for (; reason && reason[n] && n + 1 < sizeof text; ++n) text[n] = (unsigned char)reason[n] < 0x80 ? reason[n] : '?';
+    text[n] = 0;
+    jmethodID method = (*env)->GetStaticMethodID(env, type, "onRendererFailed", "(Ljava/lang/String;ZZ)V");
+    jstring message = method ? (*env)->NewStringUTF(env, text) : NULL;
+    if (method && message)
+        (*env)->CallStaticVoidMethod(env, type, method, message, device_lost ? JNI_TRUE : JNI_FALSE, recorded ? JNI_TRUE : JNI_FALSE);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+}
+
+/* The game asked for hardware OpenAL (EAX) on an Android version below 10: a saved choice (openal.c) or
+ * an attempt in the game's settings (touch_game.c, PortOpenALRequest). */
+static int openal_refused;
+void void_android_openal_refused(void)
+{
+    void_log("[openal] OpenAL (AAudio / EAX) refused: Android API %d is below the requirement", android_get_device_api_level());
+    __atomic_store_n(&openal_refused, 1, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT jboolean JNICALL Java_org_ut3_port_GameActivity_nativeOpenAlRefused(JNIEnv *env, jclass type)
+{
+    (void)env; (void)type;
+    return __atomic_exchange_n(&openal_refused, 0, __ATOMIC_ACQ_REL) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jlong JNICALL Java_org_ut3_port_GameActivity_nativeFrameTimes(JNIEnv *env, jclass type, jintArray out)
@@ -257,6 +373,17 @@ void *void_android_window_current(uint32_t *serial, int wait)
     while (wait && !window) pthread_cond_wait(&window_cond, &window_lock);
     *serial = window_serial;
     ANativeWindow *result = window;
+    pthread_mutex_unlock(&window_lock);
+    return result;
+}
+
+void *void_android_window_snapshot(uint32_t *serial, int wait)
+{
+    pthread_mutex_lock(&window_lock);
+    while (wait && !window) pthread_cond_wait(&window_cond, &window_lock);
+    *serial = window_serial;
+    ANativeWindow *result = window;
+    if (result) ANativeWindow_acquire(result);
     pthread_mutex_unlock(&window_lock);
     return result;
 }
@@ -322,15 +449,26 @@ static void release_input(void)
     void_input_mouse_snapshot(&dx, &dy, &dz, buttons);
 }
 
+/* Training changes this boundary's CFG; exclude it in both PGO modes. */
+#if defined(UT3_PGO_GENERATE) || defined(UT3_PGO_USE)
+__attribute__((no_profile_instrument_function))
+#endif
 JNIEXPORT void JNICALL Java_org_ut3_port_GameActivity_nativePause(JNIEnv *env, jclass type, jboolean pause)
 {
     (void)env; (void)type;
+    if (!pause) {
+        extern void void_guest_affinity_refresh(void);
+        void_guest_affinity_refresh();
+    }
     uint64_t state = void_audio_pause_state(), next;
     do {
         if ((state & 1u) == (pause ? 1u : 0u)) break;
         next = ((state & ~UINT64_C(1)) + 2u) | (pause ? 1u : 0u);
     } while (!__atomic_compare_exchange_n(&pause_state, &state, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     ut3_adpf_cancel(!void_android_render_ready());
+#ifdef UT3_PGO_GENERATE
+    if (pause) pgo_dump();
+#endif
     if (pause) release_input();
     if (ut3_openal_pause) ut3_openal_pause(pause != JNI_FALSE);
 }
@@ -360,8 +498,9 @@ static void *run_game(void *unused)
     (void)unused;
     int result = ut3_game_main(game_dir, data_dir, 0);
     ut3_adpf_thread_close();
-    __atomic_store_n(&game_result, result, __ATOMIC_RELEASE);
     void_log("[ut3] Android game thread returned %d", result);
+    void_log_flush();
+    __atomic_store_n(&game_result, result, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -388,20 +527,32 @@ JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativeConfigure(JNIEnv *en
     return 0;
 }
 
-JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativeStart(JNIEnv *env, jclass type, jstring data, jstring renderer, jboolean fixed_seed, jint render_width, jint render_height, jint execution_mode)
+/* Training changes this boundary's CFG; exclude it in both PGO modes. */
+#if defined(UT3_PGO_GENERATE) || defined(UT3_PGO_USE)
+__attribute__((no_profile_instrument_function))
+#endif
+JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativeStart(JNIEnv *env, jclass type, jstring data, jstring renderer,
+                                                               jboolean fixed_seed, jint render_width, jint render_height,
+                                                               jint execution_mode, jobject assets)
 {
-    (void)type;
     if (!renderer || !data || render_width < 8 || render_width > 8192 || render_height < 8 || render_height > 8192 || render_width < render_height || execution_mode < 0 || execution_mode > 1) return EINVAL;
+    if (!__atomic_load_n(&game_class, __ATOMIC_ACQUIRE)) {
+        jclass global = (jclass)(*env)->NewGlobalRef(env, type);   /* GameActivity, for onRendererFailed */
+        if (global) __atomic_store_n(&game_class, global, __ATOMIC_RELEASE);
+    }
     if (!game_started) { int identity_error = crypto_set_adapter_identity(env); if (identity_error) return identity_error; }
     const char *mode = (*env)->GetStringUTFChars(env, renderer, NULL);
     if (!mode) return ENOMEM;
+    int legacy_vulkan = !strcmp(mode, "dxvk");
     int turnip = !strcmp(mode, "dxvk-turnip");
-    int valid = !strcmp(mode, "gles") || !strcmp(mode, "dxvk") || turnip;
+    int native_turnip = !strcmp(mode, "vulkan-turnip"), native_panvk = !strcmp(mode, "vulkan-panvk");
+    int valid = !strcmp(mode, "gles") || !strcmp(mode, "vulkan") || legacy_vulkan || turnip || native_turnip ||
+        native_panvk;
     int mode_error = 0;
     if (valid && !game_started &&
-        (setenv("UT3_RENDERER", turnip ? "dxvk" : mode, 1) ||
-         setenv("UT3_VULKAN_DRIVER", turnip ? "turnip" : "system", 1) ||
-         setenv("UT3_DXVK_TURNIP", turnip ? "1" : "0", 1))) mode_error = errno;
+        (setenv("UT3_RENDERER", legacy_vulkan || turnip || native_turnip || native_panvk ? "vulkan" : mode, 1) ||
+         setenv("UT3_VULKAN_DRIVER", turnip || native_turnip ? "turnip" : native_panvk ? "panvk" : "system", 1) ||
+         setenv("UT3_DXVK_TURNIP", "0", 1))) mode_error = errno;
     (*env)->ReleaseStringUTFChars(env, renderer, mode);
     if (!valid) return EINVAL;
     if (mode_error) return mode_error;
@@ -419,18 +570,24 @@ JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativeStart(JNIEnv *env, j
     if (setenv("UT3_FPS_LIMIT", render_size, 1) || setenv("DXVK_FRAME_RATE", render_size, 1)) return errno;
     /* Original ResX=/ResY= parsing overrides first-run compatibility's saved
      * resolution at viewport creation. Keep the Android launch profile explicit. */
-    char command_line[256];
-    int command_size = snprintf(command_line, sizeof command_line,
-        "\"C:\\Games\\UT3\\Binaries\\UT3.exe\" %s -nosplash%s -forcelogflush -onethread -ResX=%d -ResY=%d%s",
-        benchmark_start ? "WAR-Torlan?NumPlay=32?SpectatorOnly=1?QuickStart=1" : "UTFrontEnd", benchmark_start ? " -nomovie" : skip_intro() ? " -nostartupmovies" : "",
-        render_width, render_height, fixed_seed ? " -fixedseed" : "");
-    if (command_size < 0 || command_size >= (int)sizeof command_line) return EOVERFLOW;
-    if (setenv("UT3_COMMAND_LINE", command_line, 1)) return errno;
+    /* JNI supplies userdata here; void_data_dir() is not initialized yet. */
     const char *user = (*env)->GetStringUTFChars(env, data, NULL);
     if (!user) return -1;
     int size = snprintf(data_dir, sizeof data_dir, "%s", user);
     (*env)->ReleaseStringUTFChars(env, data, user);
     if (size < 0 || size >= (int)sizeof data_dir) return -1;
+    char threaded_path[1100];
+    snprintf(threaded_path, sizeof threaded_path, "%s/ut3-threaded-rendering", data_dir);
+    FILE *threaded_file = fopen(threaded_path, "rb");
+    int threaded_rendering = threaded_file && fgetc(threaded_file) == '1';
+    if (threaded_file) fclose(threaded_file);
+    char command_line[256];
+    int command_size = snprintf(command_line, sizeof command_line,
+        "\"C:\\Games\\UT3\\Binaries\\UT3.exe\" %s -nosplash%s -forcelogflush%s -ResX=%d -ResY=%d%s",
+        benchmark_start ? "WAR-Torlan?NumPlay=32?SpectatorOnly=1?QuickStart=1" : "UTFrontEnd", benchmark_start ? " -nomovie" : skip_intro() ? " -nostartupmovies" : "",
+        threaded_rendering ? "" : " -onethread", render_width, render_height, fixed_seed ? " -fixedseed" : "");
+    if (command_size < 0 || command_size >= (int)sizeof command_line) return EOVERFLOW;
+    if (setenv("UT3_COMMAND_LINE", command_line, 1)) return errno;
     if (setenv("DXVK_LOG_PATH", data_dir, 1) || setenv("DXVK_STATE_CACHE_PATH", data_dir, 1)) return errno;
     {
         /* GLES program binaries (d3d9_shader.c): without a cache folder every start compiled and
@@ -465,14 +622,39 @@ JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativeStart(JNIEnv *env, j
     } else unsetenv("TU_DEBUG_FILE");
     int folder_error = part_folder(game_dir, sizeof game_dir, "PORT_PART_GAME", "/sdcard/UT3/game");
     if (folder_error) return folder_error;
+#ifdef __ANDROID__
+    jobject assets_ref = NULL;
+    if (assets) {
+        AAssetManager *manager = AAssetManager_fromJava(env, assets);
+        if (!manager) return EINVAL;
+        /* The renderer can open assets for the rest of this game process. */
+        assets_ref = (*env)->NewGlobalRef(env, assets);
+        if (!assets_ref) return ENOMEM;
+        apk_assets = manager;
+    }
+#else
+    (void)assets;
+#endif
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 64u << 20);
     pthread_t thread;
     int error = pthread_create(&thread, &attr, run_game, NULL);
     pthread_attr_destroy(&attr);
-    if (error) return error;
+    if (error) {
+#ifdef __ANDROID__
+        apk_assets = NULL;
+        if (assets_ref) (*env)->DeleteGlobalRef(env, assets_ref);
+#endif
+        return error;
+    }
     pthread_detach(thread);
+#ifdef UT3_PGO_GENERATE
+    pthread_t pgo_thread;
+    int pgo_error = pthread_create(&pgo_thread, NULL, pgo_poll, NULL);
+    if (!pgo_error) pthread_detach(pgo_thread);
+    else void_log("[pgo] poll thread failed (%d)", pgo_error);
+#endif
     game_started = 1;
     return 0;
 }

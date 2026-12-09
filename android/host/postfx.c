@@ -1,9 +1,14 @@
 /* Scene post-processing through the same D3D9 interface on GLES and DXVK. */
-#include "host.h"
+#include "d3d9_internal.h"
+#include "rhi_commands.h"
+#undef void_postfx_draw
+#include <ctype.h>
+#include "shader_glsl.inc"
 #include <math.h>
 #include <errno.h>
 #include <jni.h>
 #include "postfx_shaders.inc"
+extern int d3d_vk_active;
 
 static struct {
     uint32_t device,scratch,texture[3],surface[3],shader[3];
@@ -11,7 +16,7 @@ static struct {
     int busy,reported,frame_done;
 } postfx;
 
-void void_postfx_present(uint32_t device){if(!device||device==postfx.device)postfx.frame_done=0;}
+void void_postfx_present(uint32_t device){if(rhi_postfx_frame_pending)rhi_postfx_present(device);if(!device||device==postfx.device)postfx.frame_done=0;}
 
 /* The choices of this run: 1 FSR1, 2 FXAA. Read once: every DrawPrimitiveUP asks, and two
  * getenv scans per draw cost the game thread time. */
@@ -26,6 +31,38 @@ static int postfx_enabled(void)
         __atomic_store_n(&postfx_choices, choices, __ATOMIC_RELAXED);
     }
     return choices;
+}
+
+unsigned rhi_postfx_choices(void)
+{
+    unsigned choices=(unsigned)postfx_enabled();
+    /* Called by the serialized producer when it snapshots a native record.
+     * A disabled frame adds no postfx lifecycle record. A late settings toggle
+     * cannot strand a previously captured frame_done on the render thread. */
+    if(rhi_postfx_native_active && choices)rhi_postfx_frame_pending=1;
+    return choices;
+}
+
+/* Immutable host shaders live as long as the backend program cache, like
+ * Vulkan's screen vertex shader. No guest object or COM allocation. */
+d3d_shader *rhi_postfx_shader(unsigned index)
+{
+    static d3d_shader shaders[3];
+    if(index>=3)return NULL;
+    d3d_shader *s=&shaders[index];
+    if(s->bytecode)return s;
+    const uint32_t *code[]={fsr_easu,fsr_rcas,postfx_aa};
+    const uint32_t sizes[]={sizeof fsr_easu,sizeof fsr_rcas,sizeof postfx_aa};
+    s->pixel=1;s->bytecode=(uint8_t *)code[index];s->size=sizes[index];
+    if(!d3d_vk_active){
+        s->parse=MOJOSHADER_parse(MOJOSHADER_PROFILE_GLSLES3,"main",s->bytecode,s->size,NULL,0,NULL,0,NULL,NULL,NULL);
+        if(!s->parse||s->parse->error_count){
+            if(s->parse)MOJOSHADER_freeParseData(s->parse);
+            s->parse=NULL;s->bytecode=NULL;return NULL;
+        }
+        s->source=patch_source(s->parse->output,1);
+    }
+    return s;
 }
 
 JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativePostfx(JNIEnv *env,jclass cls,jboolean fsr,jboolean aa)
@@ -47,6 +84,7 @@ static void fxrelease(uint32_t *object){if(*object){fxcall(*object,2,0,NULL);*ob
 
 void void_postfx_reset(uint32_t device)
 {
+    if(!postfx.busy&&rhi_postfx_lifecycle_active)rhi_postfx_reset(device);
     if(postfx.busy||device!=postfx.device)return;
     postfx.busy=1;
     for(unsigned i=0;i<3;++i){fxrelease(&postfx.surface[i]);fxrelease(&postfx.texture[i]);fxrelease(&postfx.shader[i]);}
@@ -90,16 +128,19 @@ static int fxpass(uint32_t source,uint32_t target,unsigned shader,uint32_t w,uin
         (float)iw,(float)ih,1.f/iw,1.f/ih};
     if(shader==1)constants[0]=.5f;
     memcpy(GPTR(s+640),constants,sizeof constants);
-    return !(FX(d,37,0,target)||FX(d,47,s+384)||FX(d,65,0,source)||FX(d,107,postfx.shader[shader])||
+    int ok=!(FX(d,37,0,target)||FX(d,47,s+384)||FX(d,65,0,source)||FX(d,107,postfx.shader[shader])||
         FX(d,109,0,s+640,5)||FX(d,83,5,2,s+512,24));
+    return ok;
 }
 
 /* Called before the original UP draw. A full-screen scene resolve precedes all HUD draws. */
 int void_postfx_draw(uint32_t device,unsigned slot,const uint32_t *a,uint32_t *result)
 {
     int choices=postfx_enabled(),fsr=choices&POSTFX_FSR1,aa=choices&POSTFX_FXAA;
-    if(postfx.busy||postfx.frame_done||!choices)return 0;
-    if(!((a[0]==4||a[0]==5)&&a[slot==83?1:3]==2))return 0;
+    int compare=rhi_postfx_compare_enabled&&!postfx.busy;
+    if(compare)rhi_postfx_legacy_begin(device,slot,a,(unsigned)choices,postfx.frame_done||!choices);
+    if(postfx.busy||postfx.frame_done||!choices){if(compare)rhi_postfx_legacy_end(0);return 0;}
+    if(!((a[0]==4||a[0]==5)&&a[slot==83?1:3]==2)){if(compare)rhi_postfx_legacy_end(0);return 0;}
     postfx.busy=1;
     uint32_t s=void_galloc(1024),rt=0,bb=0,tex=0,decl=0,ds=0,state=0;
     int handled=0;
@@ -133,6 +174,13 @@ int void_postfx_draw(uint32_t device,unsigned slot,const uint32_t *a,uint32_t *r
     if(iw<w/4||ih<h/4||iw>w||ih>h||lo[0]<-.01f||lo[1]<-.01f||hi[0]>1.01f||hi[1]>1.01f)goto done;
     if(!fsr){iw=w;ih=h;}
     if(!fxresources(device,w,h,iw,ih))goto done;
+    if(compare){
+        rhi_postfx_legacy_resources(postfx.texture,postfx.surface,postfx.shader);
+        uint32_t read=0,write=0;
+        if(!FX(device,68,0,11,s))read=MEM32(s);
+        if(!FX(device,58,194,s))write=MEM32(s);
+        rhi_postfx_legacy_scene(tex,rt,read,write);
+    }
     if(FX(device,59,1,s)||(state=MEM32(s))==0)goto done;
     if(!FX(device,40,s))ds=MEM32(s);
     uint32_t viewport[]={0,0,iw,ih,0,0x3f800000};memcpy(GPTR(s+32),viewport,24);
@@ -160,5 +208,6 @@ restore:
 done:
     fxrelease(&state);fxrelease(&ds);fxrelease(&decl);fxrelease(&tex);fxrelease(&bb);fxrelease(&rt);
     void_gfree(s);postfx.busy=0;
+    if(compare)rhi_postfx_legacy_end(handled);
     return handled;
 }

@@ -3916,6 +3916,21 @@ void MOJOSHADER_freeParseData(const MOJOSHADER_parseData *_data)
     // we don't f(data->profile), because that's internal static data.
 
     f((void *) data->mainfn, d);
+#if SUPPORT_PROFILE_SPIRV
+    if (data->profile && data->output_len > (int)sizeof(SpirvPatchTable) &&
+        (strcmp(data->profile, MOJOSHADER_PROFILE_SPIRV) == 0 ||
+         strcmp(data->profile, MOJOSHADER_PROFILE_GLSPIRV) == 0))
+    {
+        SpirvPatchTable table;
+        memcpy(&table, data->output + data->output_len - sizeof(table), sizeof(table));
+        for (int usage = 0; usage < MOJOSHADER_USAGE_TOTAL; ++usage)
+            for (int index = 0; index < 16; ++index)
+            {
+                f(table.attrib_type_load_offsets[usage][index].load_types, d);
+                f(table.attrib_type_load_offsets[usage][index].load_opcodes, d);
+            }
+    }
+#endif
     f((void *) data->output, d);
     f((void *) data->constants, d);
     f((void *) data->swizzles, d);

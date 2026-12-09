@@ -7,7 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from build_android import UE3_NATIVE_TARGETS, WRAPS, native_same_unit_calls
+from build_android import UE3_NATIVE_TARGETS, WRAPS, native_same_unit_calls, native_visibility_bit_scans
 from tests.host_environment import CLANG, environment
 
 
@@ -29,6 +29,24 @@ class NativeSameUnitCallsTest(unittest.TestCase):
         self.assertEqual(result.count('RECOMP_CALL(__wrap_sub_00486030)'), 2)
         self.assertIn('RECOMP_CALL(sub_12345678)', result)
         self.assertEqual(native_same_unit_calls(result), (result, 0))
+
+    def test_physx_direct_calls_are_redirected_in_their_own_unit(self):
+        body = 'void sub_1E21D930(void) {\n}\n'
+        caller = 'void caller(void) { RECOMP_CALL(sub_1E21D930); }\n'
+        source = '#include "functions.h"\n' + body + caller
+        result, count = native_same_unit_calls(source, 'physxcore')
+        self.assertEqual(count, 1)
+        self.assertIn('#include "physxcore/functions.h"', result)
+        self.assertIn(body, result)
+        self.assertIn('RECOMP_CALL(__wrap_sub_1E21D930)', result)
+        self.assertEqual(native_same_unit_calls(source), (source, 0))
+
+    def test_visibility_scan_leaves_zero_guard_and_flags(self):
+        source = ('if (_v) { for (_i = 31; !((_v >> _i) & 1u); _i--) ; '
+                  'eax = _i; } _flag_a = _flag_b = _v;')
+        expected = ('if (_v) { _i = 31u - (unsigned)__builtin_clz(_v); '
+                    'eax = _i; } _flag_a = _flag_b = _v;')
+        self.assertEqual(native_visibility_bit_scans(source), expected)
 
     def test_compiled_same_unit_call_uses_native_and_keeps_fallback(self):
         definitions = ''.join(f'void {name}(void) {{\n    value += {i + 1};\n}}\n'

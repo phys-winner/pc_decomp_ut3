@@ -60,6 +60,7 @@ void __wrap_sub_00B6AF10(void)
 }
 
 extern void void_physx_native_init(void);
+extern void __wrap_sub_1E1E5840(void);
 extern void void_render_native_init(void);
 extern void void_game_native_init(void);
 extern void void_render_hash_init(void);
@@ -76,10 +77,42 @@ extern void void_ai_trace_native_init(void);
 extern void void_crt_native_init(void);
 extern void void_core_native_init(void);
 extern void void_collision_native_init(void);
+extern void void_lzo_native_init(void);
 extern void void_particle_native_init(void);
 extern void void_site_cache_init(void);
 extern void void_query_wait_init(void);
 extern void void_rhi_native_init(void);
+extern void rhi_trace_init(void);
+extern void rhi_boot_install(void);
+extern int rhi_boot_mode(void);
+extern void rhi_boot_capture(void);
+extern void __wrap_sub_0158D870(void), __wrap_sub_0158BC90(void), __wrap_sub_0158CD20(void);
+extern void __wrap_sub_0158B6B0(void);
+extern void __wrap_sub_0158C950(void);
+extern void __wrap_sub_01596A70(void);
+extern int rhi_boot_native_enabled(void);
+extern void rhi_boot_event_init(void);
+
+/* Literal registrations belong in a .c file for builder full-register
+ * discovery. Direct generated calls additionally need UE3_NATIVE_TARGETS. */
+void rhi_boot_install(void)
+{
+    rhi_boot_capture(); /* userdata/rhi-boot and userdata/rhi-token, once per process */
+    if (!rhi_boot_mode()) return;
+    void_dispatch_add(0x0158D870u, __wrap_sub_0158D870);
+    void_dispatch_add(0x0158BC90u, __wrap_sub_0158BC90);
+    void_dispatch_add(0x0158CD20u, __wrap_sub_0158CD20);
+    /* vtable-only. Absent unless rhi-boot=1, rhi-token=1 and mode 1, so the
+     * lifted bodies still run for mode 0, mode 2 and switch-absent. None of
+     * these addresses is in UE3_NATIVE_TARGETS. 01596A70 is SetDepthBoundsTest:
+     * its lift dereferences [RHI+0xC], which stays 0 for the native-boot life. */
+    if (rhi_boot_native_enabled()) {
+        void_dispatch_add(0x0158B6B0u, __wrap_sub_0158B6B0);
+        void_dispatch_add(0x0158C950u, __wrap_sub_0158C950);
+        void_dispatch_add(0x01596A70u, __wrap_sub_01596A70);
+        void_dispatch_add(0x01590FE0u, rhi_boot_event_init);
+    }
+}
 
 void void_features_init(void)
 {
@@ -88,6 +121,7 @@ void void_features_init(void)
              "optimal (ARM64 optimizations; experimental defaults preserved)" :
              "exact (recompiled x86 algorithms; manual game kernels disabled)");
     void_physx_native_init();
+    void_dispatch_add(0x1E1E5840u, __wrap_sub_1E1E5840);
     void_render_native_init();
     void_game_native_init();
     void_render_hash_init();
@@ -104,9 +138,12 @@ void void_features_init(void)
     void_crt_native_init();
     void_core_native_init();
     void_collision_native_init();
+    void_lzo_native_init();
     void_particle_native_init();
     void_query_wait_init();
     void_rhi_native_init();
+    rhi_trace_init();
+    rhi_boot_install();
     void_dispatch_add(0x00B6AF10u, __wrap_sub_00B6AF10);
     physx_scene = void_dispatch_find(0x1E12A1D0u);
     physx_cloth = void_dispatch_find(0x1E13C930u);

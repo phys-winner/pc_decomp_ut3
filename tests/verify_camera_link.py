@@ -68,14 +68,16 @@ def verify(path, objects, wrapper):
             assert len(relocs)==1 and relocs[0]['r_info_type']==1027 and relocs[0]['r_addend']==wrapped
             assert word(address-8)==guest
             return {'guest':hex(guest),'target':hex(wrapped)}
+        game_objects, = [p.parent for p in objects.rglob('functions_0312.o') if p.parent.name.lower() == 'ut3']
         report={}
         for target,files,count,guest in [
             ('sub_00486270',['functions_0312.o'],2,0x486270),
-            ('sub_00C85710',['functions_0095.o','functions_0312.o','functions_0337.o'],4,0xC85710)]:
+            ('sub_00C85710',['functions_0095.o','functions_0312.o','functions_0337.o'],4,0xC85710),
+            ('sub_006BD790',[],0,0x6BD790)]:
             wrapped=symbols['__wrap_'+target]['st_value'];real=symbols[target]['st_value'];assert wrapped!=real
             callers=[]
             for filename in files:
-                for owner,offset,kind in edges(objects/'generated/UT3'/filename,target):
+                for owner,offset,kind in edges(game_objects/filename,target):
                     callers.append(branch(owner,offset,kind,wrapped))
             assert len(callers)==count,(target,len(callers),count)
             real_calls=[branch(owner,offset,kind,real) for owner,offset,kind in edges(wrapper,'__real_'+target)]
@@ -91,10 +93,10 @@ def main():
     parser.add_argument('--wrapper-object',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)
     args=parser.parse_args()
-    report={'status':'PASS_REAL_AOT_ELF_BOTH_CAMERA_WRAPPERS','elf_sha256':hashlib.sha256(args.elf.read_bytes()).hexdigest(),
+    report={'status':'PASS_REAL_AOT_ELF_CAMERA_WRAPPERS','elf_sha256':hashlib.sha256(args.elf.read_bytes()).hexdigest(),
             'edges':verify(args.elf,args.objects,args.wrapper_object),'device_executed':False}
     args.output.write_text(json.dumps(report,indent=2)+'\n')
-    print('PASS real AOT ELF:2 ctor +4 CalcSceneView calls +2 dispatch pointers; both wrapper->real edges')
+    print('PASS real AOT ELF: 2 ctor and 4 CalcSceneView calls, 3 dispatch pointers, and all wrapper-to-original edges')
 
 
 if __name__=='__main__':main()

@@ -11,6 +11,8 @@
  * vertex shader is compiled per BGRA-input mask. */
 #include "d3d9_internal.h"
 #include "d3d9_thread.inc"
+#include "rhi_constants.inc"
+#include "rhi_vk_api.inc"
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -76,18 +78,30 @@ static void forget_shader(d3d_shader *shader);
 static void prelink_created(d3d_shader *s);
 static void prelink_forget(d3d_shader *s);
 
+#include "shader_archive.inc"
+#include "shader_archive_load.inc"
+#include "rhi_shader.inc"
+
 /* Programs, GL shaders and the prelink tables live on the render thread; a
  * shader is created by the game's (MojoShader there) and handed over. */
+static void shader_payload_destroy(d3d_shader *s)
+{
+    if (d3d_vk_active) d3d_vk_forget_shader(s);
+    else { prelink_forget(s); forget_shader(s); }
+    if (s->gl_plain) glDeleteShader(s->gl_plain);
+    if (s->parse && s->parse->profile == archive_profile) archive_metadata_free(s->parse);
+    else {
+        if (s->parse) MOJOSHADER_freeParseData(s->parse);
+        free(s->source);
+    }
+    free(s->bytecode);
+    free(s->parse_code);
+}
+
 static void run_shader_destroy(void *args)
 {
     d3d_shader *s = *(d3d_shader **)args;
-    prelink_forget(s);
-    forget_shader(s);
-    if (s->gl_plain) glDeleteShader(s->gl_plain);
-    if (s->parse) MOJOSHADER_freeParseData(s->parse);
-    free(s->bytecode);
-    free(s->parse_code);
-    free(s->source);
+    shader_payload_destroy(s);
     free(s);
 }
 
@@ -97,367 +111,16 @@ static void shader_destroy(void_com_object *o)
     d3d_rt_call(run_shader_destroy, &s, sizeof s);
 }
 
-static void run_shader_created(void *args) { prelink_created(*(d3d_shader **)args); }
+static void run_shader_created(void *args) { if (!d3d_vk_active) prelink_created(*(d3d_shader **)args); }
 
 /* Insert `text` before the first occurrence of `anchor` (or append). */
-static char *insert_before(const char *src, const char *anchor, const char *text)
-{
-    const char *at = strstr(src, anchor);
-    size_t head = at ? (size_t)(at - src) : strlen(src), len = strlen(src), n = strlen(text);
-    char *out = (char *)malloc(len + n + 1);
-    memcpy(out, src, head);
-    memcpy(out + head, text, n);
-    strcpy(out + head + n, src + head);
-    return out;
-}
-
-/* MojoShader's GLSL ES for ps_1_x reads texture coordinates through globals
- * initialized from io_ varyings it never declares (`vec4 ps_t0 = io_5_0;`),
- * and GLSL ES wants constant global initializers. Declare every io_ varying
- * the source uses and move such initializers to the start of main. */
-static char *fix_pixel_varyings(const char *src)
-{
-    char decls[2048] = "", moved[2048] = "";
-    size_t dn = 0, mn = 0;
-    for (const char *p = strstr(src, "io_"); p; p = strstr(p + 3, "io_")) {
-        if (p > src && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) continue;
-        unsigned u, i;
-        if (sscanf(p, "io_%u_%u", &u, &i) != 2) continue;
-        char decl[48];
-        snprintf(decl, sizeof decl, "in highp vec4 io_%u_%u;", u, i);
-        if (strstr(src, decl) || strstr(decls, decl)) continue;
-        dn += (size_t)snprintf(decls + dn, sizeof decls - dn, "%s\n", decl);
-    }
-    size_t len = strlen(src);
-    char *body = (char *)malloc(len + 1), *w = body;
-    for (const char *line = src; *line;) {
-        const char *end = strchr(line, '\n');
-        size_t n = end ? (size_t)(end - line + 1) : strlen(line);
-        char name[32];
-        unsigned u, i;
-        if (!strncmp(line, "vec4 ps_", 8) && sscanf(line, "vec4 %31[a-z_0-9] = io_%u_%u;", name, &u, &i) == 3) {
-            w += sprintf(w, "vec4 %s;\n", name);
-            mn += (size_t)snprintf(moved + mn, sizeof moved - mn, "\t%s = io_%u_%u;\n", name, u, i);
-        } else {
-            memcpy(w, line, n);
-            w += n;
-        }
-        line += n;
-    }
-    *w = 0;
-    if (!dn && !mn) return body;
-    char *with_decls = insert_before(body, "void main()", decls);
-    free(body);
-    if (!mn) return with_decls;
-    const char *mainp = strstr(with_decls, "void main()");
-    const char *brace = mainp ? strchr(mainp, '{') : NULL;
-    if (!brace) return with_decls;
-    size_t at = (size_t)(brace + 1 - with_decls);
-    char *out = (char *)malloc(strlen(with_decls) + mn + 2);
-    memcpy(out, with_decls, at);
-    out[at] = '\n';
-    memcpy(out + at + 1, moved, mn);
-    strcpy(out + at + 1 + mn, with_decls + at);
-    free(with_decls);
-    return out;
-}
-
-static char *patch_shader(const char *src, int pixel);
-
-/* The colour reads MojoShader emits: texture2D, texture2DProj, texture2DLod, textureCube, ...
- * (not textureSize or textureGather). */
-static int srgb_read_call(const char *name, size_t n)
-{
-    static const char *const shapes[] = { "", "2D", "Cube", "3D", "2DRect" }, *const kinds[] = { "", "Proj" },
-        *const levels[] = { "", "Lod", "Grad" };
-    if (n < 7 || strncmp(name, "texture", 7)) return 0;
-    for (int s = 0; s < 5; ++s) for (int k = 0; k < 2; ++k) for (int l = 0; l < 3; ++l) {
-        char full[32];
-        snprintf(full, sizeof full, "texture%s%s%s", shapes[s], kinds[k], levels[l]);
-        if (strlen(full) == n && !strncmp(name, full, n)) return 1;
-    }
-    return 0;
-}
-
-/* D3DSAMP_SRGBTEXTURE: every colour read of pixel sampler n becomes void_srgb(read, 1 << n), which
- * linearizes it when the draw's vpSrgb has bit n (d3d9_gl.c srgb_mask), and colour output 0 gets
- * void_srgb_write (patch_shader) for bit 16. The helper follows the default precision lines. */
-static char *fix_srgb_reads(const char *src)
-{
-    size_t len = strlen(src), calls = 0;
-    for (const char *p = strstr(src, "(ps_s"); p; p = strstr(p + 1, "(ps_s")) ++calls;
-    char *body = (char *)malloc(len + calls * 24 + 1), *w = body;
-    for (const char *p = src; *p;) {
-        if (*p == 't' && (p == src || !(isalnum((unsigned char)p[-1]) || p[-1] == '_'))) {
-            const char *q = p;
-            while (isalnum((unsigned char)*q) || *q == '_') ++q;
-            unsigned n = 0;
-            int used = 0, read = *q == '(' && srgb_read_call(p, (size_t)(q - p)) &&
-                sscanf(q + 1, "ps_s%u%n", &n, &used) == 1 && n < 16 && q[1 + used] == ',';
-            if (read) {
-                /* A depth comparison returns a float, never a colour. */
-                char shadow[48];
-                snprintf(shadow, sizeof shadow, "sampler2DShadow ps_s%u;", n);
-                read = !strstr(src, shadow);
-            }
-            if (read) {
-                const char *e = q;
-                for (int depth = 0; *e; ++e) if (*e == '(') ++depth; else if (*e == ')' && --depth == 0) break;
-                if (*e == ')') {
-                    w += sprintf(w, "void_srgb(");
-                    memcpy(w, p, (size_t)(e - p + 1));
-                    w += e - p + 1;
-                    w += sprintf(w, ", %u)", 1u << n);
-                    p = e + 1;
-                    continue;
-                }
-            }
-            memcpy(w, p, (size_t)(q - p));
-            w += q - p;
-            p = q;
-            continue;
-        }
-        *w++ = *p++;
-    }
-    *w = 0;
-    const char *helper =
-        "uniform highp int vpSrgb;\n"
-        "vec4 void_srgb(vec4 c, highp int bit) {\n"
-        "\tif ((vpSrgb & bit) == 0) return c;\n"
-        "\treturn vec4(mix(pow((c.rgb + 0.055) * (1.0 / 1.055), vec3(2.4)), c.rgb * (1.0 / 12.92),\n"
-        "\t\tvec3(lessThanEqual(c.rgb, vec3(0.04045)))), c.a);\n}\n";
-    /* After the preamble: #version, #define and #extension lines and the default precisions. */
-    const char *at = body;
-    while (*at == '#' || !strncmp(at, "precision ", 10) || *at == '\n') {
-        const char *end = strchr(at, '\n');
-        if (!end) break;
-        at = end + 1;
-    }
-    if (at == body || !*at) { free(body); return strdup(src); }
-    size_t head = (size_t)(at - body);
-    char *out = (char *)malloc(strlen(body) + strlen(helper) + 1);
-    memcpy(out, body, head);
-    strcpy(out + head, helper);
-    strcpy(out + head + strlen(helper), body + head);
-    free(body);
-    return out;
-}
-
-static int alpha_test_mode(const uint32_t *rs)
-{
-    uint32_t func = rs[25], ref = rs[24] & 255u;
-    /* Our clamped 8-bit alpha makes GEQUAL/0 and LEQUAL/255 pass for every finite output. */
-    if (!rs[15] || func == 8 || (func == 7 && ref == 0) || (func == 4 && ref == 255)) return 0;
-    return func >= 1 && func <= 7 ? (int)func : 9;
-}
-
-static char *alpha_test_source(const char *src, int mode)
-{
-    if (mode < 0 || mode > 7) return strdup(src);
-    const char *begin = strstr(src, "uniform int vpAlphaFunc;\nuniform float vpAlphaRef;\nvoid void_alpha_test() {\n");
-    const char *end_text = "\tif (!pass) discard;\n}\n";
-    const char *end = begin ? strstr(begin, end_text) : NULL;
-    if (!end) return strdup(src);
-    end += strlen(end_text);
-    char helper[512] = "";
-    if (mode) {
-        static const char *const compare[] = { "", "false", "a < vpAlphaRef", "a == vpAlphaRef",
-            "a <= vpAlphaRef", "a > vpAlphaRef", "a != vpAlphaRef", "a >= vpAlphaRef" };
-        snprintf(helper, sizeof helper, "uniform float vpAlphaRef;\nvoid void_alpha_test() {\n"
-            "\tfloat a = floor(clamp(ps_oC0.a, 0.0, 1.0) * 255.0 + 0.5);\n"
-            "\tbool pass = %s;\n\tif (!pass) discard;\n}\n", compare[mode]);
-    }
-    char *out = (char *)malloc(strlen(src) + strlen(helper) + 1), *w = out;
-    memcpy(w, src, (size_t)(begin - src)); w += begin - src;
-    if (mode) {
-        strcpy(w, helper);
-        strcpy(w + strlen(helper), end);
-        return out;
-    }
-    const char *call = "void_alpha_test();";
-    for (const char *p = end; *p;) {
-        if (!strncmp(p, call, strlen(call))) p += strlen(call);
-        else *w++ = *p++;
-    }
-    *w = 0;
-    return out;
-}
-
-static char *fix_pixel_precision(const char *src)
-{
-    const char *old = "precision mediump float;", *at = strstr(src, old);
-    if (!at) return strdup(src);
-    /* Depth comparisons need D3D's float precision, including the texture read. */
-    const char *precision = "precision highp float;\nprecision highp sampler2D;\n"
-                            "precision highp samplerCube;\nprecision highp sampler3D;";
-    size_t head = (size_t)(at - src);
-    char *out = (char *)malloc(strlen(src) + strlen(precision) + 1);
-    memcpy(out, src, head);
-    strcpy(out + head, precision);
-    strcpy(out + head + strlen(precision), at + strlen(old));
-    return out;
-}
-
-static char *fix_color_shadow(const char *src)
-{
-    const char *compare = "\tps_r0.xyz = ((ps_r0.w > 0.5) ? ps_r0.xyz : ps_r1.xyz);";
-    /* The verified H5 terrain shadow shader stores depth in an RGBA8 atlas's alpha. */
-    if (!strstr(src, "uniform sampler2D ps_s1;") ||
-        !strstr(src, "ps_r0.w = clamp((ps_t1.w + -ps_t2.z) * 4.0, 0.0, 1.0);") ||
-        !strstr(src, "ps_r0.w = ps_c4.w + ps_r0.w;") || !strstr(src, compare)) return strdup(src);
-    const char *helper =
-        "float vpShadowCoverage(vec2 uv, float reference, float bias) {\n"
-        " vec2 size = vec2(textureSize(ps_s1, 0)), p = uv * size - 0.5;\n"
-        " vec2 f = fract(p);\n"
-        " vec4 depths = textureGather(ps_s1, uv, 3).wzxy;\n"
-        " vec4 lit = vec4(greaterThan(vec4(bias) + clamp((depths - reference) * 4.0, 0.0, 1.0), vec4(0.5)));\n"
-        " return mix(mix(lit.x, lit.y, f.x), mix(lit.z, lit.w, f.x), f.y);\n}\n";
-    char *with_helper = insert_before(src, "void main()", helper);
-    const char *at = strstr(with_helper, compare);
-    const char *filtered = "\tps_r0.xyz = mix(ps_r1.xyz, ps_r0.xyz, vpShadowCoverage(io_5_1.xy, ps_t2.z, ps_c4.w));";
-    size_t head = (size_t)(at - with_helper);
-    char *out = (char *)malloc(strlen(with_helper) + strlen(filtered) + 1);
-    memcpy(out, with_helper, head);
-    strcpy(out + head, filtered);
-    strcpy(out + head + strlen(filtered), at + strlen(compare));
-    free(with_helper);
-    return out;
-}
-
-
-/* vs_1_x writes the address register with mov, which MojoShader emits as a
- * plain float-to-int assignment (`vs_a0.x = vs_r0.x;`) that GLSL rejects.
- * D3D floors the value there (Wine does the same); mova keeps its own
- * rounding and is already an int expression. */
-static char *fix_address_moves(const char *src)
-{
-    size_t len = strlen(src);
-    char *out = (char *)malloc(len * 2 + 64), *w = out;
-    for (const char *line = src; *line;) {
-        const char *end = strchr(line, '\n');
-        size_t n = end ? (size_t)(end - line + 1) : strlen(line);
-        const char *p = line;
-        while (*p == '\t' || *p == ' ') ++p;
-        char mask[8];
-        int prefix = 0;
-        if (sscanf(p, "vs_a0.%7[xyzw] = %n", mask, &prefix) == 1 && prefix > 0 &&
-            strncmp(p + prefix, "int(", 4) && strncmp(p + prefix, "ivec", 4)) {
-            const char *expr = p + prefix, *semi = strchr(expr, ';');
-            if (semi && semi < line + n) {
-                size_t comps = strlen(mask);
-                w += sprintf(w, "%.*s", (int)(p - line), line);
-                if (comps == 1) w += sprintf(w, "vs_a0.%s = int(floor(%.*s));\n", mask, (int)(semi - expr), expr);
-                else w += sprintf(w, "vs_a0.%s = ivec%zu(floor(%.*s));\n", mask, comps, (int)(semi - expr), expr);
-                line += n;
-                continue;
-            }
-        }
-        memcpy(w, line, n);
-        w += n;
-        line += n;
-    }
-    *w = 0;
-    return out;
-}
-
-static char *patch_source(const char *original, int pixel)
-{
-    char *out;
-    if (!pixel) {
-        char *fixed = fix_address_moves(original);
-        out = patch_shader(fixed, 0);
-        free(fixed);
-    } else {
-        char *precise = fix_pixel_precision(original);
-        char *fixed = fix_pixel_varyings(precise);
-        free(precise);
-        char *shadow = fix_color_shadow(fixed);
-        free(fixed);
-        char *srgb = fix_srgb_reads(shadow);
-        free(shadow);
-        out = patch_shader(srgb, 1);
-        free(srgb);
-    }
-    /* Gather needs 3.10, and linked stages (including fixed-function halves) must agree. */
-    if (!strncmp(out, "#version 300 es", 15)) memcpy(out, "#version 310 es", 15);
-    return out;
-}
-
-static char *patch_shader(const char *src, int pixel)
-{
-    size_t len = strlen(src), returns = 0;
-    for (const char *r = strstr(src, "return;"); r; r = strstr(r + 7, "return;")) ++returns;
-    char *out = (char *)malloc(len * 2 + returns * 64 + 2048);
-    char *w = out;
-    if (!pixel) {
-        const char *decl = strstr(src, "uniform float vpFlip;");
-        const char *flip = strstr(src, "gl_Position.y = gl_Position.y * vpFlip;");
-        if (!decl || !flip) { strcpy(out, src); return out; }
-        size_t a = (size_t)(decl - src) + strlen("uniform float vpFlip;");
-        memcpy(w, src, a); w += a;
-        w += sprintf(w, "\nuniform vec2 vpHalfPixel;");
-        size_t b = (size_t)(flip - src) + strlen("gl_Position.y = gl_Position.y * vpFlip;");
-        memcpy(w, src + a, b - a); w += b - a;
-        w += sprintf(w, "\n\tgl_Position.xy += vpHalfPixel * gl_Position.w;");
-        strcpy(w, src + b);
-        return out;
-    }
-    /* Pixel: find colour output 0 and main's body. */
-    const char *mainp = strstr(src, "void main()");
-    const char *out0 = strstr(src, "ps_oC0");
-    if (!mainp || !out0) { strcpy(out, src); return out; }
-    size_t head = (size_t)(mainp - src);
-    memcpy(w, src, head); w += head;
-    if (strstr(src, "uniform highp int vpSrgb;"))
-        w += sprintf(w,
-            "void void_srgb_write() {\n"
-            "\tif ((vpSrgb & 65536) == 0) return;\n"
-            "\tvec3 c = clamp(ps_oC0.rgb, 0.0, 1.0);\n"
-            "\tps_oC0.rgb = mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThanEqual(c, vec3(0.0031308))));\n"
-            "}\n");
-    else
-        w += sprintf(w, "void void_srgb_write() {}\n");
-    w += sprintf(w,
-        "uniform int vpAlphaFunc;\nuniform float vpAlphaRef;\n"
-        "void void_alpha_test() {\n"
-        "\tfloat a = floor(clamp(ps_oC0.a, 0.0, 1.0) * 255.0 + 0.5);\n"
-        "\tbool pass = true;\n"
-        "\tif (vpAlphaFunc == 1) pass = false;\n"
-        "\telse if (vpAlphaFunc == 2) pass = a < vpAlphaRef;\n"
-        "\telse if (vpAlphaFunc == 3) pass = a == vpAlphaRef;\n"
-        "\telse if (vpAlphaFunc == 4) pass = a <= vpAlphaRef;\n"
-        "\telse if (vpAlphaFunc == 5) pass = a > vpAlphaRef;\n"
-        "\telse if (vpAlphaFunc == 6) pass = a != vpAlphaRef;\n"
-        "\telse if (vpAlphaFunc == 7) pass = a >= vpAlphaRef;\n"
-        "\tif (!pass) discard;\n}\n");
-    /* Copy main, rewriting each `return;` at any depth inside it. */
-    const char *p = mainp;
-    const char *brace = strchr(p, '{');
-    if (!brace) { strcpy(w, p); return out; }
-    memcpy(w, p, (size_t)(brace - p + 1)); w += brace - p + 1;
-    int depth = 1;
-    p = brace + 1;
-    while (*p && depth > 0) {
-        if (*p == '{') ++depth;
-        else if (*p == '}') { if (--depth == 0) break; }
-        if (!strncmp(p, "return;", 7) && (p == src || !isalnum((unsigned char)p[-1]))) {
-            w += sprintf(w, "{ void_srgb_write(); void_alpha_test(); return; }");
-            p += 7;
-            continue;
-        }
-        *w++ = *p++;
-    }
-    /* A main without a trailing return still needs the test. */
-    w += sprintf(w, "\tvoid_srgb_write();\n\tvoid_alpha_test();\n");
-    strcpy(w, p);
-    return out;
-}
+#include "shader_glsl.inc"
 
 /* Shaders stored without a constant table cannot use relative constant
  * addressing in MojoShader (it sizes the uniform array from the CTAB). Give
  * such bytecode a synthetic CTAB declaring one float4 array over every
  * register the stage has; the instructions are untouched. */
-static uint8_t *with_synthetic_ctab(const uint8_t *code, uint32_t size, int pixel, uint32_t *out_size)
+uint8_t *d3d_shader_synthetic_ctab(const uint8_t *code, uint32_t size, int pixel, uint32_t *out_size)
 {
     uint32_t regs = pixel ? 224 : 256;
     uint8_t blob[128];
@@ -486,22 +149,44 @@ static uint8_t *with_synthetic_ctab(const uint8_t *code, uint32_t size, int pixe
     return out;
 }
 
-d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, uint32_t bytecode)
+static d3d_shader *shader_payload_create(d3d_device *dev, int pixel, uint32_t bytecode, int notify,
+                                        d3d_shader *storage)
 {
     uint32_t size = d3d_shader_bytecode_size(bytecode);
     if (!size) { void_log("[d3d9] shader bytecode without end token"); return NULL; }
-    d3d_shader *s = (d3d_shader *)calloc(1, sizeof *s);
+    d3d_shader *s = storage ? storage : (d3d_shader *)calloc(1, sizeof *s);
+    if (!s) return NULL;
     uint64_t start = void_perf_now_ns();
     s->dev = dev;
     s->pixel = pixel;
     s->size = size;
     s->bytecode = (uint8_t *)malloc(size);
+    if (!s->bytecode) { if (!storage) free(s); return NULL; }
     memcpy(s->bytecode, GPTR(bytecode), size);
+    if (d3d_vk_active) return s;
+    if (size >= 4 && s->bytecode[0] == 0 && s->bytecode[1] == 3) {
+        s->parse = archive_shader(s);
+        if (s->parse) {
+            s->source = (char *)s->parse->output;
+            static unsigned archive_hits;
+            if (!(archive_hits++ & 1023))
+                void_log("[shaders] GLSL archive hits: %u", archive_hits);
+            void_perf_add(VOID_PERF_SHADER_COMPILE, void_perf_now_ns() - start, 0);
+            if (notify) d3d_rt_call(run_shader_created, &s, sizeof s);
+            return s;
+        }
+    }
+    /* Not in the shipped archive: translated here (a mod's material, the port's own post-effect kernels,
+     * Exact mode). Stock game shaders never come this way (tools/check_shader_archives.py). */
+    static unsigned runtime_translations;
+    if (runtime_translations++ < 64)
+        void_log("[shaders] translated on the device: %s %016llx, %u bytes (%u so far)", pixel ? "pixel" : "vertex",
+            (unsigned long long)shader_code_hash(s->bytecode, size), size, runtime_translations);
     s->parse = MOJOSHADER_parse(MOJOSHADER_PROFILE_GLSLES3, "main", s->bytecode, size, NULL, 0, NULL, 0, NULL, NULL, NULL);
     if (s->parse && s->parse->error_count && strstr(s->parse->errors[0].error, "without a CTAB")) {
         MOJOSHADER_freeParseData(s->parse);
         uint32_t patched_size;
-        uint8_t *patched = with_synthetic_ctab(s->bytecode, size, pixel, &patched_size);
+        uint8_t *patched = d3d_shader_synthetic_ctab(s->bytecode, size, pixel, &patched_size);
         s->parse = MOJOSHADER_parse(MOJOSHADER_PROFILE_GLSLES3, "main", patched, patched_size, NULL, 0, NULL, 0, NULL, NULL, NULL);
         s->parse_code = patched;
         s->parse_size = patched_size;
@@ -515,7 +200,8 @@ d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, uint32_t bytecode)
             size > 12 ? w[3] : 0, s->parse && s->parse->error_count ? s->parse->errors[0].error : "no parse data");
         if (s->parse) MOJOSHADER_freeParseData(s->parse);
         free(s->bytecode);
-        free(s);
+        free(s->parse_code);
+        if (!storage) free(s);
         return NULL;
     }
     /* Diagnostics: inputs that collapse onto one varying name. */
@@ -540,8 +226,44 @@ d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, uint32_t bytecode)
             }
     s->source = patch_source(s->parse->output, pixel);
     void_perf_add(VOID_PERF_SHADER_COMPILE, void_perf_now_ns() - start, 0);
-    d3d_rt_call(run_shader_created, &s, sizeof s);
+    if (notify) d3d_rt_call(run_shader_created, &s, sizeof s);
     return s;
+}
+
+d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, uint32_t bytecode)
+{ return shader_payload_create(dev, pixel, bytecode, 1, NULL); }
+
+#define RHI_SHADER_IMPLEMENTATION
+#include "rhi_shader.inc"
+
+/* Kept in this .c: the builder scans literal registrations to retain the full
+ * guest register protocol, including the inlined W8 destructor entry. The
+ * device owner calls this after its legacy/native registrations. */
+void rhi_shader_init(int *mode, void (*invalidate)(void), void (*legacy_bind)(void))
+{
+    rhi_shader_read_token_switch();
+    rhi_shader_mode = mode;
+    rhi_shader_invalidate = invalidate;
+    rhi_shader_legacy_bind = legacy_bind;
+    if (!mode || !*mode || !invalidate) return;
+    void_dispatch_add(0x01592600u, rhi_shader_decl_entry);
+    void_dispatch_add(0x015928F0u, rhi_shader_vs_entry);
+    void_dispatch_add(0x015929C0u, rhi_shader_ps_entry);
+    void_dispatch_add(0x01592A90u, rhi_shader_bss_entry);
+    void_dispatch_add(0x01592BA0u, rhi_shader_bss_destroy_entry);
+    void_dispatch_add(0x01597E70u, rhi_shader_bind_entry);
+    void_dispatch_add(0x0158D150u, rhi_shader_decl_add);
+    void_dispatch_add(0x0158D170u, rhi_shader_decl_remove);
+    void_dispatch_add(0x0158D190u, rhi_shader_decl_count);
+    void_dispatch_add(0x0158D1D0u, rhi_shader_vs_add);
+    void_dispatch_add(0x0158D1F0u, rhi_shader_vs_remove);
+    void_dispatch_add(0x0158D210u, rhi_shader_vs_count);
+    void_dispatch_add(0x0158D250u, rhi_shader_ps_add);
+    void_dispatch_add(0x0158D270u, rhi_shader_ps_remove);
+    void_dispatch_add(0x0158D290u, rhi_shader_ps_count);
+    void_dispatch_add(0x0158D2D0u, rhi_shader_bss_add);
+    void_dispatch_add(0x0158D2F0u, rhi_shader_bss_remove);
+    void_dispatch_add(0x0158D320u, rhi_shader_bss_count);
 }
 
 static int shader_type_ok(const d3d_shader *s, int pixel) { return s && s->pixel == pixel; }
@@ -583,6 +305,43 @@ uint32_t d3d_wrap_shader(d3d_shader *s)
     return guest;
 }
 
+/* Native declarations share the payload/header, canonical refcount and COM
+ * final-release path, exactly like FR10 buffers. No second facade object. */
+COM_METHOD(native_decl, QueryInterface, 3)
+{
+    void_com_object *o = void_com_host(THIS_);
+    if (void_guid_equal(ARG(1), IID_IDirect3DVertexDeclaration9) || void_guid_equal(ARG(1), IID_IUnknown)) {
+        void_com_addref(o); MEM32(ARG(2)) = THIS_; return D3D_OK;
+    }
+    MEM32(ARG(2)) = 0; return E_NOINTERFACE_;
+}
+COM_METHOD(native_decl, GetDevice, 2)
+{
+    d3d_decl *d = void_com_host(THIS_);
+    void_com_addref(&d->dev->com); MEM32(ARG(1)) = d->dev->com.guest; return D3D_OK;
+}
+COM_METHOD(native_decl, GetDeclaration, 3)
+{
+    d3d_decl *d = void_com_host(THIS_);
+    uint32_t out = ARG(1), count = (uint32_t)d->count + 1;
+    if (out && MEM32(ARG(2)) < count) { MEM32(ARG(2)) = count; return D3DERR_INVALIDCALL; }
+    if (out) {
+        memcpy(GPTR(out), d->elements, (size_t)d->count * sizeof *d->elements);
+        const d3d_vertex_element end = {255, 0, 17, 0, 0, 0};
+        memcpy(GPTR(out + 8u * (uint32_t)d->count), &end, sizeof end);
+    }
+    MEM32(ARG(2)) = count; return D3D_OK;
+}
+static const void_fn native_decl_methods[] = {
+    native_decl_QueryInterface, shd_AddRef, shd_Release, native_decl_GetDevice, native_decl_GetDeclaration
+};
+static void_com_class native_decl_class = {"IDirect3DVertexDeclaration9", 5, native_decl_methods, 0};
+static uint32_t shader_native_wrap(void_com_object *object, RhiRefKind kind)
+{
+    return void_com_wrap(object, kind == RHI_SHADER_DECL_KIND ? &native_decl_class :
+        kind == RHI_SHADER_PS_KIND ? &shader_class_ps : &shader_class_vs, 0);
+}
+
 /* ------------------------------------------------------------- programs */
 typedef struct { int type, index, count; } umap_t;
 
@@ -595,11 +354,12 @@ typedef struct program {
     int owns_vs, owns_ps;
     GLint loc_vs_f, loc_vs_i, loc_vs_b, loc_ps_f, loc_ps_i, loc_ps_b;
     GLint loc_flip, loc_half, loc_alpha_func, loc_alpha_ref, loc_srgb;
-    umap_t vs_map[256], ps_map[256];
+    umap_t vs_map[256 + 16 + 16], ps_map[224 + 16 + 16];
     int vs_map_count, ps_map_count;
     int vs_f_count, vs_i_count, vs_b_count, ps_f_count, ps_i_count, ps_b_count;
     float *vs_f, *ps_f;           /* what the GL program holds (GL starts uniforms at zero, as calloc does) */
     int32_t *vs_i, *ps_i, *vs_b, *ps_b;
+    GLint int_loc[2][16], bool_loc[2][16];
     GLint *vs_f_loc, *ps_f_loc;   /* element locations, queried on first use (-2: not yet) */
     int attr_count;
     int attr_usage[16], attr_index[16];
@@ -609,13 +369,13 @@ typedef struct program {
     int last_alpha_func;
     float last_alpha_ref;
     uint32_t last_srgb;           /* GL starts vpSrgb at zero */
-    uint32_t uploaded_generation;
+    uint64_t uploaded_generation[2];
+    const RhiConstants *constant_owner;
     struct program *next;
 } program_t;
 
 static program_t *programs[1024];
 static program_t *current_program;
-uint32_t d3d_constant_generation = 1;
 
 static uint32_t program_hash(const d3d_shader *vs, const d3d_shader *ps, uint32_t bgra, uint32_t ff_id, int alpha)
 {
@@ -667,13 +427,13 @@ void d3d_shader_reset(void)
         }
     }
     current_program = NULL;
-    ++d3d_constant_generation;
 }
 
 /* Compiling and linking wait on the driver's compiler for tens of
  * milliseconds a program: other guest threads (FMOD's mixer) run meanwhile. */
 static GLuint compile(GLenum type, const char *source)
 {
+    rhi_shader_count(RHI_SHADER_COMPILES);
     uint64_t start = void_perf_now_ns();
     GLuint sh = glCreateShader(type);
     glShaderSource(sh, 1, &source, NULL);
@@ -694,21 +454,28 @@ static GLuint compile(GLenum type, const char *source)
     return sh;
 }
 
-static void build_map(const MOJOSHADER_parseData *pd, umap_t *map, int *map_count, int *fc, int *ic, int *bc)
+static int build_map(const MOJOSHADER_parseData *pd, unsigned stage, umap_t *map, unsigned capacity,
+    int *map_count, int *fc, int *ic, int *bc)
 {
     *map_count = *fc = *ic = *bc = 0;
+    int *packed[] = {fc, ic, bc};
     for (int i = 0; i < pd->uniform_count; ++i) {
         const MOJOSHADER_uniform *u = &pd->uniforms[i];
         if (u->constant) continue;
         int count = u->array_count ? u->array_count : 1;
+        if (u->type != MOJOSHADER_UNIFORM_FLOAT && u->type != MOJOSHADER_UNIFORM_INT &&
+            u->type != MOJOSHADER_UNIFORM_BOOL) return 0;
+        unsigned limit = rhi_constant_limit(stage * 3 + u->type);
+        if ((unsigned)*map_count >= capacity || count < 1 || u->index < 0 ||
+            (unsigned)u->index > limit || (unsigned)count > limit - (unsigned)u->index ||
+            (unsigned)count > limit - (unsigned)*packed[u->type]) return 0;
         map[*map_count].type = u->type;
         map[*map_count].index = u->index;
         map[*map_count].count = count;
         ++*map_count;
-        if (u->type == MOJOSHADER_UNIFORM_FLOAT) *fc += count;
-        else if (u->type == MOJOSHADER_UNIFORM_INT) *ic += count;
-        else *bc += count;
+        *packed[u->type] += count;
     }
+    return 1;
 }
 
 /* MojoShader emits literal arrays as separate GLSL uniforms; API constant uploads must not replace them. */
@@ -737,6 +504,20 @@ static void upload_constant_arrays(GLuint program, const MOJOSHADER_parseData *p
 static char *vertex_source(d3d_shader *vs, uint32_t mask)
 {
     if (!mask) return strdup(vs->source);
+    if (vs->parse->profile == archive_profile) {
+        void *storage;
+        const shader_archive_record *cached = find_glsl(vs, mask, &storage);
+        rhi_shader_archive_event(cached != NULL);
+        if (cached) {
+            char *source = strdup(archive_payload(cached));
+            free(storage);
+            return source;
+        }
+    }
+    static unsigned runtime_variants;
+    if (runtime_variants++ < 64)
+        void_log("[shaders] vertex variant translated on the device: %016llx, %u bytes, D3DCOLOR mask %x",
+            (unsigned long long)shader_code_hash(vs->bytecode, vs->size), vs->size, mask);
     MOJOSHADER_swizzle swiz[16];
     unsigned n = 0;
     for (int i = 0; i < vs->parse->attribute_count && i < 16; ++i) {
@@ -1116,8 +897,16 @@ static program_t *link_program(d3d_shader *vs, d3d_shader *ps, uint32_t bgra_mas
     GLint vpos = glGetUniformLocation(p->gl, "vposFlip");
     if (vpos >= 0) glUniform2f(vpos, 1.0f, 0.0f);
     p->last_alpha_func = -1;
-    if (vs) build_map(vs->parse, p->vs_map, &p->vs_map_count, &p->vs_f_count, &p->vs_i_count, &p->vs_b_count);
-    if (ps) build_map(ps->parse, p->ps_map, &p->ps_map_count, &p->ps_f_count, &p->ps_i_count, &p->ps_b_count);
+    if ((vs && !build_map(vs->parse, 0, p->vs_map, sizeof p->vs_map / sizeof p->vs_map[0],
+            &p->vs_map_count, &p->vs_f_count, &p->vs_i_count, &p->vs_b_count)) ||
+        (ps && !build_map(ps->parse, 1, p->ps_map, sizeof p->ps_map / sizeof p->ps_map[0],
+            &p->ps_map_count, &p->ps_f_count, &p->ps_i_count, &p->ps_b_count))) {
+        void_log("[d3d9] invalid shader constant map");
+        destroy_program(p);
+        return NULL;
+    }
+    for (unsigned stage = 0; stage < 2; ++stage) for (unsigned i = 0; i < 16; ++i)
+        p->int_loc[stage][i] = p->bool_loc[stage][i] = -2;
     p->vs_f = (float *)calloc((size_t)p->vs_f_count * 4 + 4, sizeof(float));
     p->ps_f = (float *)calloc((size_t)p->ps_f_count * 4 + 4, sizeof(float));
     p->vs_i = (int32_t *)calloc((size_t)p->vs_i_count * 4 + 4, sizeof(int32_t));
@@ -1151,14 +940,30 @@ static program_t *link_program(d3d_shader *vs, d3d_shader *ps, uint32_t bgra_mas
     return p;
 }
 
-static void pack(const umap_t *map, int count, const float (*f)[4], const int32_t (*iv)[4], const int32_t *b,
-    float *of, int32_t *oi, int32_t *ob)
+static void pack(const umap_t *map, int count, RhiConstants *c, unsigned stage, uint64_t seen,
+    void *fresh[3], void *held[3], unsigned lo[3], unsigned hi[3])
 {
+    for (unsigned t = 0; t < 3; ++t) { lo[t] = UINT32_MAX; hi[t] = 0; }
+    unsigned at[3] = {0};
     for (int k = 0; k < count; ++k) {
         const umap_t *m = &map[k];
-        if (m->type == MOJOSHADER_UNIFORM_FLOAT) { memcpy(of, f[m->index], 16u * (uint32_t)m->count); of += 4 * m->count; }
-        else if (m->type == MOJOSHADER_UNIFORM_INT) { memcpy(oi, iv[m->index], 16u * (uint32_t)m->count); oi += 4 * m->count; }
-        else { for (int i = 0; i < m->count; ++i) ob[i] = b[m->index + i] != 0; ob += m->count; }
+        unsigned t = (unsigned)m->type, a, b, width = t == MOJOSHADER_UNIFORM_BOOL ? 4u : 16u;
+        if (rhi_constants_span(c, stage * 3 + t, m->index, m->count, seen, &a, &b)) {
+            unsigned first = at[t] + a - m->index, last = at[t] + b - m->index;
+            /* Packed offsets increase within each bank. Seed only gaps
+             * between dirty spans from the held bytes, in this single pass. */
+            if (!hi[t]) lo[t] = first;
+            else if (first > hi[t])
+                memcpy((uint8_t *)fresh[t] + hi[t] * width,
+                    (const uint8_t *)held[t] + hi[t] * width, (first - hi[t]) * width);
+            hi[t] = last;
+            uint8_t *dst = (uint8_t *)fresh[t] + first * width;
+            const void *src = rhi_constant_bytes(c, stage * 3 + t, a);
+            if (t == MOJOSHADER_UNIFORM_BOOL) {
+                for (unsigned i = 0; i < b - a; ++i) ((int32_t *)dst)[i] = ((const int32_t *)src)[i] != 0;
+            } else memcpy(dst, src, (b - a) * width);
+        }
+        at[t] += m->count;
     }
 }
 
@@ -1168,18 +973,18 @@ static void pack(const umap_t *map, int count, const float (*f)[4], const int32_
  * to that element's own location (GLSL ES does not promise consecutive ones);
  * when the compiler dropped that element, the whole array goes from the base. */
 static void upload_vec4(GLuint prog, const char *name, GLint base, GLint *locs, float *held, const float *fresh,
-    int count)
+    int first, int end)
 {
-    int first = 0, last = count - 1;
-    if (count >= 16) {
+    int last = end - 1;
+    if (end - first >= 16) {
         /* Skip equal cache lines before refining the changed range. */
-        while (first + 4 <= count && !memcmp(held + 4 * first, fresh + 4 * first, 64)) first += 4;
-        while (first < count && !memcmp(held + 4 * first, fresh + 4 * first, 16)) ++first;
-        if (first == count) return;
+        while (first + 4 <= end && !memcmp(held + 4 * first, fresh + 4 * first, 64)) first += 4;
+        while (first < end && !memcmp(held + 4 * first, fresh + 4 * first, 16)) ++first;
+        if (first == end) { rhi_constants_uploaded(0); return; }
         while (last - first >= 4 && !memcmp(held + 4 * (last - 3), fresh + 4 * (last - 3), 64)) last -= 4;
     } else {
-        while (first < count && !memcmp(held + 4 * first, fresh + 4 * first, 16)) ++first;
-        if (first == count) return;
+        while (first < end && !memcmp(held + 4 * first, fresh + 4 * first, 16)) ++first;
+        if (first == end) { rhi_constants_uploaded(0); return; }
     }
     while (last > first && !memcmp(held + 4 * last, fresh + 4 * last, 16)) --last;
     memcpy(held + 4 * first, fresh + 4 * first, 16u * (uint32_t)(last - first + 1));
@@ -1191,15 +996,26 @@ static void upload_vec4(GLuint prog, const char *name, GLint base, GLint *locs, 
     if (!first) glUniform4fv(base, last + 1, held);
     else if (locs[first] >= 0) glUniform4fv(locs[first], last - first + 1, held + 4 * first);
     else glUniform4fv(base, last + 1, held);
+    rhi_constants_uploaded((size_t)(first && locs[first] >= 0 ? last - first + 1 : last + 1) * 16);
 }
 
-static void upload_ints(GLint loc, int32_t *held, const int32_t *fresh, int count, int vec4)
+static void upload_ints(GLuint prog, const char *name, GLint loc, int32_t *locs,
+    int32_t *held, const int32_t *fresh, unsigned first, unsigned end, int vec4)
 {
-    size_t bytes = (size_t)count * (vec4 ? 16u : 4u);
-    if (!memcmp(held, fresh, bytes)) return;
-    memcpy(held, fresh, bytes);
-    if (vec4) glUniform4iv(loc, count, held);
-    else glUniform1iv(loc, count, held);
+    unsigned width = vec4 ? 4u : 1u;
+    while (first < end && !memcmp(held + first * width, fresh + first * width, width * 4)) ++first;
+    while (end > first && !memcmp(held + (end - 1) * width, fresh + (end - 1) * width, width * 4)) --end;
+    if (first == end) { rhi_constants_uploaded(0); return; }
+    memcpy(held + first * width, fresh + first * width, (end - first) * width * 4);
+    if (first && locs[first] == -2) {
+        char element[64];
+        snprintf(element, sizeof element, "%s[%u]", name, first);
+        locs[first] = glGetUniformLocation(prog, element);
+    }
+    if (first && locs[first] >= 0) loc = locs[first]; else first = 0;
+    if (vec4) glUniform4iv(loc, end - first, held + first * width);
+    else glUniform1iv(loc, end - first, held + first * width);
+    rhi_constants_uploaded((end - first) * width * 4);
 }
 
 
@@ -1207,25 +1023,34 @@ void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_fu
 {
     program_t *p = current_program;
     if (!p) return;
-    if (p->uploaded_generation != d3d_constant_generation) {
-        /* D3D9 limits: 256 vertex and 224 pixel float registers, 16 int and 16 bool each. */
-        static float vs_f[256 * 4 + 4], ps_f[256 * 4 + 4];
-        static int32_t vs_i[16 * 4 + 4], ps_i[16 * 4 + 4], vs_b[16 + 1], ps_b[16 + 1];
-        if (p->vs_f_count > 256 || p->ps_f_count > 256 || p->vs_i_count > 16 || p->ps_i_count > 16 ||
-            p->vs_b_count > 16 || p->ps_b_count > 16)
-            void_fatal("shader constants beyond the D3D9 register files (%d/%d/%d, %d/%d/%d)",
-                p->vs_f_count, p->vs_i_count, p->vs_b_count, p->ps_f_count, p->ps_i_count, p->ps_b_count);
-        pack(p->vs_map, p->vs_map_count, (const float (*)[4])dev->st.vs_f, (const int32_t (*)[4])dev->st.vs_i, dev->st.vs_b, vs_f, vs_i, vs_b);
-        pack(p->ps_map, p->ps_map_count, (const float (*)[4])dev->st.ps_f, (const int32_t (*)[4])dev->st.ps_i, dev->st.ps_b, ps_f, ps_i, ps_b);
-        if (p->loc_vs_f >= 0 && p->vs_f_count)
-            upload_vec4(p->gl, "vs_uniforms_vec4", p->loc_vs_f, p->vs_f_loc, p->vs_f, vs_f, p->vs_f_count);
-        if (p->loc_vs_i >= 0 && p->vs_i_count) upload_ints(p->loc_vs_i, p->vs_i, vs_i, p->vs_i_count, 1);
-        if (p->loc_vs_b >= 0 && p->vs_b_count) upload_ints(p->loc_vs_b, p->vs_b, vs_b, p->vs_b_count, 0);
-        if (p->loc_ps_f >= 0 && p->ps_f_count)
-            upload_vec4(p->gl, "ps_uniforms_vec4", p->loc_ps_f, p->ps_f_loc, p->ps_f, ps_f, p->ps_f_count);
-        if (p->loc_ps_i >= 0 && p->ps_i_count) upload_ints(p->loc_ps_i, p->ps_i, ps_i, p->ps_i_count, 1);
-        if (p->loc_ps_b >= 0 && p->ps_b_count) upload_ints(p->loc_ps_b, p->ps_b, ps_b, p->ps_b_count, 0);
-        p->uploaded_generation = d3d_constant_generation;
+    if (p->vs_f_count > 256 || p->ps_f_count > 224 || p->vs_i_count > 16 || p->ps_i_count > 16 ||
+        p->vs_b_count > 16 || p->ps_b_count > 16) void_fatal("shader constants beyond D3D9 register files");
+    RhiConstants *c = dev->constants;
+    if (p->constant_owner != c) {
+        p->constant_owner = c;
+        memset(p->uploaded_generation, 0, sizeof p->uploaded_generation);
+    }
+    for (unsigned stage = 0; stage < 2; ++stage) {
+        if (!(stage ? p->ps_map_count : p->vs_map_count)) continue;
+        uint64_t seen = p->uploaded_generation[stage];
+        if (seen && seen == c->stage[stage]) { rhi_constants_uploaded(0); continue; }
+        float floats[256 * 4];
+        int32_t ints[16 * 4], bools[16];
+        void *fresh[3] = {floats, ints, bools};
+        void *held[3] = {stage ? p->ps_f : p->vs_f, stage ? p->ps_i : p->vs_i, stage ? p->ps_b : p->vs_b};
+        unsigned lo[3], hi[3];
+        pack(stage ? p->ps_map : p->vs_map, stage ? p->ps_map_count : p->vs_map_count,
+            c, stage, seen, fresh, held, lo, hi);
+        GLint f = stage ? p->loc_ps_f : p->loc_vs_f, iv = stage ? p->loc_ps_i : p->loc_vs_i;
+        GLint bv = stage ? p->loc_ps_b : p->loc_vs_b;
+        if (f >= 0 && hi[0]) upload_vec4(p->gl, stage ? "ps_uniforms_vec4" : "vs_uniforms_vec4",
+            f, stage ? p->ps_f_loc : p->vs_f_loc, held[0], floats, lo[0], hi[0]);
+        if (iv >= 0 && hi[1]) upload_ints(p->gl, stage ? "ps_uniforms_ivec4" : "vs_uniforms_ivec4",
+            iv, p->int_loc[stage], held[1], ints, lo[1], hi[1], 1);
+        if (bv >= 0 && hi[2]) upload_ints(p->gl, stage ? "ps_uniforms_bool" : "vs_uniforms_bool",
+            bv, p->bool_loc[stage], held[2], bools, lo[2], hi[2], 0);
+        if (!hi[0] && !hi[1] && !hi[2]) rhi_constants_uploaded(0);
+        p->uploaded_generation[stage] = c->stage[stage];
     }
     if (p->loc_half >= 0 && (p->last_half[0] != half_x || p->last_half[1] != half_y)) {
         glUniform2f(p->loc_half, half_x, half_y);
@@ -1248,10 +1073,9 @@ void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_fu
 /* --------------------------------------------------- program prelinking */
 /* A program is linked the first time a draw uses its pair of shaders, and on Adreno that link is
  * tens of milliseconds: the first rocket, explosion or vehicle of a match stalled its frame. The
- * pairs seen so far (userdata/ShaderCache/pairs.txt, plus the ones shipped in shader_pairs.c) are
- * kept as hashes of the two bytecodes and the variant; once the game has created both shaders of a
- * known pair -- while a map loads -- the program is linked right there (or loaded from the binary
- * cache) and the first draw finds it ready. A pair is never linked without both live shaders. */
+ * pairs seen on this device (userdata/ShaderCache/pairs.txt) are kept as hashes of the two
+ * bytecodes and the variant. When the game creates both shaders of a known pair, prelink their
+ * program so the first draw finds it ready. Use the stock list when there is no persistent cache. */
 #include <EGL/egl.h>
 extern const uint64_t d3d_shipped_pairs[][3];
 extern const uint32_t d3d_shipped_pair_count;
@@ -1303,10 +1127,6 @@ static void pairs_load(void)
     pairs_loaded = 1;
     memset(pair_vs_head, 0xFF, sizeof pair_vs_head);
     memset(pair_ps_head, 0xFF, sizeof pair_ps_head);
-    for (uint32_t i = 0; i < d3d_shipped_pair_count; ++i)
-        pair_add(d3d_shipped_pairs[i][0], d3d_shipped_pairs[i][1], (uint32_t)(d3d_shipped_pairs[i][2] >> 8),
-                 (int)(d3d_shipped_pairs[i][2] & 0xFF));
-    uint32_t shipped = pair_count;
     const char *dir = void_cache_dir();
     if (dir) {
         char path[1100];
@@ -1318,8 +1138,12 @@ static void pairs_load(void)
         while (f && fscanf(f, "%llx %llx %x %d", &vs, &ps, &bgra, &alpha) == 4)
             pair_add(vs, ps, bgra, alpha);
         if (f) fclose(f);
+    } else {
+        for (uint32_t i = 0; i < d3d_shipped_pair_count; ++i)
+            pair_add(d3d_shipped_pairs[i][0], d3d_shipped_pairs[i][1], (uint32_t)(d3d_shipped_pairs[i][2] >> 8),
+                     (int)(d3d_shipped_pairs[i][2] & 0xFF));
     }
-    void_log("[d3d9] program prelinking: %u shipped and %u recorded shader pairs", shipped, pair_count - shipped);
+    void_log("[d3d9] program prelinking: %u %s shader pairs", pair_count, dir ? "recorded" : "shipped");
 }
 
 static void prelink_record(d3d_shader *vs, d3d_shader *ps, uint32_t bgra, int alpha)

@@ -4,6 +4,11 @@
 !/.gitignore
 !/.gitattributes
 !/.gitmodules
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/update-manifest.yml
 !/readme.md
 !/LICENSE
 !/THIRD_PARTY_NOTICES.md
@@ -13,6 +18,7 @@
 !/dependencies-dxvk.json
 !/dependencies-host.json
 !/dependencies-turnip.json
+!/dependencies-panvk.json
 !/dependencies-textures.json
 !/dependencies-vkd3d.json
 
@@ -67,12 +73,15 @@
 !/reference/homm5/
 !/reference/adrenotools/
 !/reference/turnip-android/
+!/reference/panvk-android/
 !/reference/audio-runtime/
 !/reference/dxvk-runtime/
 !/reference/dxvk/
 !/reference/astcenc/
 !/reference/etcpak/
 !/reference/vkd3d/
+!/reference/libogg-1.3.5/
+!/reference/libvorbis-1.3.7/
 /reference/dxvk/**
 !/reference/dxvk/**/
 !/reference/dxvk/LICENSE
@@ -110,6 +119,7 @@
 .env.*
 local.properties
 STATE.md
+HANDOFF.md
 AGENTS.md
 
 # The pinned prebuilt runtimes the APK packages (hash-pinned in dependencies-*.json).
@@ -120,3 +130,9 @@ AGENTS.md
 !/reference/fsr1/
 !/reference/fsr1/ffx_fsr1.h
 !/reference/fsr1/FSR1-MIT.txt
+
+# Local cross-port audit and session handoff notes.
+/android/launcher/docs/PORT_AUDIT.md
+/android/launcher/docs/PORT_SYNC_CONTINUE.md
+/android/launcher/docs/PORT_SYNC_OPEN_ITEMS.md
+/android/launcher/docs/PORT_SYNC_PROMPT.md

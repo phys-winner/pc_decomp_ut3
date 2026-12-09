@@ -32,6 +32,8 @@ event int Main(string Params)
     local UIRoot.UIProviderScriptFieldValue Value;
     local array<UIDataProvider.UIDataProviderField> Fields;
     local GameEngine TestEngine;
+    local UTProfileSettings StockProfile;
+    local int VibrationId, VibrationValue;
     local AndroidPortViewportClient Viewport;
     local UIScene FirstScene, SecondScene;
     local UTUIFrontEnd_SettingsPanels TemplatePanels;
@@ -81,6 +83,12 @@ event int Main(string Params)
     if (!Check(Store.Settings.executionMode == 0, "optimal execution mode saves index")) return 1;
     Store.SetCurrentValueIndex('executionMode', 1);
     Store.CommitCollection('executionMode');
+    StockProfile = new(None) class'UTProfileSettings';
+    StockProfile.SetToDefaults();
+    if (!Check(StockProfile.GetProfileSettingId('ControllerVibration', VibrationId)
+        && StockProfile.SetProfileSettingValueId(VibrationId, 0)
+        && StockProfile.GetProfileSettingValueId(VibrationId, VibrationValue) && VibrationValue == 0,
+        "stock controller profile can turn its vibration off")) return 1;
     TestEngine = new(None) class'GameEngine';
     Viewport = new(TestEngine) class'AndroidPortViewportClient';
     Viewport.PortStore = Store;
@@ -250,7 +258,12 @@ event int Main(string Params)
     Store.CommitCollection('touchVehicleProfile');
     if (!Check(Store.Settings.touchVehicleProfile == 4, "turret profile")) return 1;
     ValueStore.GetSupportedScriptFields(Fields);
-    if (!Check(Fields.Length == 18, "scalar fields discoverable")) return 1;
+    if (!Check(Fields.Length == 19, "scalar fields discoverable")) return 1;
+    if (!Check(ValueStore.GetFieldValue("deviceVibration", Value) && Value.StringValue == "1",
+        "device vibration defaults to on even with the stock gamepad setting off")) return 1;
+    Value.StringValue = "0";
+    if (!Check(ValueStore.SetFieldValue("deviceVibration", Value) && !Store.Settings.deviceVibration,
+        "device vibration checkbox saves off")) return 1;
     if (!Check(ValueStore.GetFieldValue("uiScale", Value)
         && Value.RangeValue.CurrentValue == 100 && Value.RangeValue.MinValue == 100
         && Value.RangeValue.MaxValue == 150 && Value.RangeValue.NudgeValue == 5,
@@ -468,13 +481,8 @@ event int Main(string Params)
     Viewport = new(TestEngine) class'AndroidPortViewportClient';
     if (!Check(class'AndroidPortViewportClient'.static.FormatPortCDKey(0x5e7a4250) == "5VZA-FBTJ-LH96-PHJQ",
         "CD key matches original decoder and checksum domain")) return 1;
-    Viewport.HandlePortStartupLogin(0);
+    Viewport.HandlePortStartupLogin();
     if (!Check(!Viewport.PortStartupLoginHandled, "startup login waits without an initialized UI")) return 1;
-    Viewport.PortStartupLoginHandled = true;
-    Viewport.NextStartupLoginCheck = 0.5;
-    Viewport.HandlePortStartupLogin(1.0);
-    if (!Check(Viewport.NextStartupLoginCheck == 0.5, "completed startup login does not repeat")) return 1;
-    Viewport.PortStartupLoginHandled = false;
     Viewport.PortScrollTarget = ScaleList;
     Viewport.PortScrollSteps = 5;
     Viewport.HandlePortScrollRequest();

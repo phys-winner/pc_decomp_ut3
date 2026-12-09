@@ -50,11 +50,21 @@ void d3d_rt_frame_done(void);
  * none to let go. */
 void d3d_rt_wait_begin(void);
 void d3d_rt_wait_end(void);
-/* The render thread calls poll(0) between batches of records and poll(1) when
- * it runs out of them; while that returns nonzero it naps briefly and asks
- * again with poll(2) (query results). */
+/* userdata/render-wakeup, read once: 0 legacy spins/50 us query sleeps,
+ * 1 POLL conditions, 2 adaptive spin then conditions (default). Optional
+ * render-wakeup-stats=1 logs cumulative per-site counters every 120 frames
+ * and at exit, including signal-to-wakeup latency and spin ns/frame.
+ * The render thread calls poll(0) between batches and poll(1) when empty;
+ * pending GPU work bypasses hybrid spin and uses a 2 ms fallback, poll(2).
+ * With no queries the POLL/hybrid missed-notification fallback is 5 ms. */
 void d3d_rt_set_idle(int (*poll)(int idle));
 int d3d_rt_render_tid(void);
+/* One game-thread query waiter. Publication wakes it only when armed; modes
+ * 1/2 check the serial/result after arming with a 2 ms timeout fallback.
+ * Mode 0 restores the 50 us pending-FLUSH sleep (including EINTR retry).
+ * The caller releases the guest machine around the wait, as for readbacks. */
+void d3d_rt_query_notify(void);
+void d3d_rt_query_wait(_Atomic uint32_t *answer, uint32_t serial);
 typedef struct {
     uint64_t records, bytes;              /* recorded by the game's thread */
     uint64_t syncs, sync_ns;              /* game waits for an answer (read-backs, d3d_rt_sync) */
@@ -75,6 +85,7 @@ void d3d_rt_stats(d3d_rt_stats_t *out);
 #define D3D_RT_DIRTY_WORDS ((D3D_RT_STATE_PIECES + 31u) / 32u)
 extern uint32_t d3d_rt_dirty_bits[D3D_RT_DIRTY_WORDS];
 extern uint32_t d3d_rt_dirty_summary;          /* one bit per word of d3d_rt_dirty_bits that holds something */
+extern uint16_t rhi_draw_dirty[D3D_RT_STATE_PIECES]; /* actual touched DWORDs */
 
 static inline void d3d_rt_dirty(d3d_device *d, const void *p, size_t n)
 {
@@ -88,11 +99,23 @@ static inline void d3d_rt_dirty(d3d_device *d, const void *p, size_t n)
         d3d_rt_dirty_bits[word] |= (UINT32_MAX << lo) & (UINT32_MAX >> (31u - hi));
         d3d_rt_dirty_summary |= 1u << word;
     }
+    for (uint32_t piece = first; piece <= last; ++piece) {
+        uint32_t lo = piece == first ? (uint32_t)(off % 64u) / 4u : 0;
+        uint32_t hi = piece == last ? (uint32_t)((off + n - 1u) % 64u) / 4u : 15;
+        rhi_draw_dirty[piece] |= (uint16_t)((0xFFFFu << lo) & (0xFFFFu >> (15u - hi)));
+    }
 }
 #define D3D_RT_DIRTY(d, lvalue) d3d_rt_dirty((d), &(lvalue), sizeof(lvalue))
 
 d3d_device *d3d_rt_device(void);
 void d3d_rt_sync_state(d3d_device *d);
+/* Fused typed header and changed state, consumed by a backend adapter. */
+void d3d_rt_draw_record(d3d_device *d, const void *header, uint32_t bytes, d3d_rt_fn consume);
+/* QA only: compact snapshot without consuming the original's dirty state. */
+void d3d_rt_compare_record(d3d_device *d, const void *header, uint32_t bytes, d3d_rt_fn consume, void *indices);
+const uint8_t *d3d_rt_apply_draw_state(const void *state);
+const uint8_t *d3d_rt_decode_draw_state(d3d_device *d, const void *state);
+void d3d_gl_forget_surface(d3d_surface *surface);
 /* The mirror starts over as the device does (CreateDevice, Reset): every piece
  * is sent again with the next sync. */
 void d3d_rt_device_reset(d3d_device *d);
@@ -106,16 +129,19 @@ typedef struct {
     int has_gl;                           /* game: GL storage was asked for */
     const d3d_native_format *rt_native;   /* render: the blocks the GL storage holds */
     uint32_t rt_lod;                      /* render: SetLOD as applied */
+    void *vk;                            /* render: Vulkan texture storage */
 } d3d_texture_rt;
 typedef struct {
     d3d_surface s;
     int has_gl;                           /* game: a standalone GL texture was asked for */
+    void *vk;
 } d3d_surface_rt;
 typedef struct {
     d3d_buffer b;
     uint32_t rt_shadow;                   /* render: the guest copy its records read */
     int rt_locks;                         /* render: locks open as recorded */
     uint64_t read_at;                     /* game: record position after the last that reads the copy */
+    void *vk;
 } d3d_buffer_rt;
 typedef struct {
     d3d_query q;
@@ -124,6 +150,8 @@ typedef struct {
     _Atomic uint32_t answer;              /* render: serial << 2 | QUERY_* result, published */
     _Atomic int polling;                  /* game asked, the render thread has not looked yet */
     uint32_t rt_serial;                   /* render: serial of the end it ran last */
+    _Atomic uint32_t vk_samples;
+    void *vk;
 } d3d_query_rt;
 #define TEX_RT(t) ((d3d_texture_rt *)(t))
 #define SURF_RT(s) ((d3d_surface_rt *)(s))

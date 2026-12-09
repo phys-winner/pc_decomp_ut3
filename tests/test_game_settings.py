@@ -33,10 +33,11 @@ public class PacingCheck {
     public static void main(String[] args)throws Exception {
         Path root=Paths.get(args[0]);File game=new File(args[1]);
         String profile=GameSettings.read(new File(game,"UTGame/Config/DefaultCompat.ini"));
-        String current="[Engine.GameEngine]\r\nbSmoothFrameRate=TRUE\r\nMaxSmoothedFrameRate=62\r\nMinSmoothedFrameRate=22\r\nOtherTiming=preserve\r\n[engine.gameengine]\r\nbSmoothFrameRate=TRUE\r\n[SystemSettings]\r\nScreenPercentage=100\r\nUnknownVideo=stay\r\n[Custom]\r\n; user comment\r\nEntry=a\r\nEntry=a\r\nName=Игрок\r\n";
+        String current="[Engine.GameEngine]\r\nbSmoothFrameRate=TRUE\r\nMaxSmoothedFrameRate=62\r\nMinSmoothedFrameRate=22\r\nOtherTiming=preserve\r\n[engine.gameengine]\r\nbSmoothFrameRate=TRUE\r\n[SystemSettings]\r\nScreenPercentage=100\r\nUnknownVideo=stay\r\n[Custom]\r\n; user comment\r\nEntry=a\r\nEntry=a\r\nName=Игрок\r\n"
+            +"[Engine.StartupPackages]\r\nbSerializeStartupPackagesFromMemory=TRUE\r\nPackage=StartupA\r\nPackage=StartupB\r\n";
         int cases=0;
-        for(String renderer:new String[]{"gles","dxvk","dxvk-turnip"}) {
-            boolean nativePacer=!renderer.equals("gles");
+        for(String renderer:new String[]{"gles","vulkan","vulkan-turnip","vulkan-panvk","dxvk","dxvk-turnip"}) {
+            boolean nativePacer=renderer.startsWith("dxvk");
             assert GameSettings.nativeFramePacer(renderer)==nativePacer;
             for(int fps:new int[]{30,45,60,90,120,144,240,1000}) {
                 String baseline=GameSettings.minimum(current,profile,2400,1080,fps);
@@ -48,6 +49,9 @@ public class PacingCheck {
                 value(candidate,"Engine.GameEngine","OtherTiming","preserve");
                 value(candidate,"SystemSettings","ScreenPercentage","100");
                 value(candidate,"SystemSettings","UseVsync","False");
+                String withVsync=current.replace("ScreenPercentage=100", "ScreenPercentage=100\r\nUseVsync=True");
+                value(GameSettings.minimum(withVsync,profile,2400,1080,fps,nativePacer),
+                    "SystemSettings","UseVsync","True");
                 value(candidate,"SystemSettings","ResX","2400");value(candidate,"SystemSettings","ResY","1080");
                 value(candidate,"SystemSettings","UnknownVideo","stay");
                 assert entries(candidate,"Custom","Entry").equals(Arrays.asList("a","a"));
@@ -58,6 +62,8 @@ public class PacingCheck {
                 String prepared=GameSettings.read(engine);value(prepared,"Engine.GameEngine","bSmoothFrameRate",nativePacer?"FALSE":"TRUE");
                 value(prepared,"Engine.GameEngine","MaxSmoothedFrameRate",Integer.toString(fps));
                 value(prepared,"SystemSettings","ScreenPercentage","100");
+                value(prepared,"Engine.StartupPackages","bSerializeStartupPackagesFromMemory","False");
+                assert entries(prepared,"Engine.StartupPackages","Package").equals(Arrays.asList("StartupA","StartupB"));
                 assert prepared.contains("Name=Игрок")&&entries(prepared,"Custom","Entry").equals(Arrays.asList("a","a"));
                 assert Arrays.equals(Files.readAllBytes(folder.resolve("UTEngine.before-widescreen-120.ini.bak")),original);
                 byte[] saved=Files.readAllBytes(engine.toPath()),compat=Files.readAllBytes(folder.resolve("UTCompat.ini"));
@@ -186,6 +192,14 @@ public class SettingsCheck {
         assert GameSettings.defaultLanguage(game.toFile(),Locale.forLanguageTag("ru-RU")).equals("RUS");
         assert GameSettings.defaultLanguage(game.toFile(),Locale.GERMAN).equals("DEU");
         assert GameSettings.defaultLanguage(game.toFile(),Locale.JAPANESE).equals("INT");
+        Path englishOnly=folder.resolve("english-only");
+        Files.createDirectories(englishOnly.resolve("UTGame/Localization/INT"));
+        Files.createDirectories(englishOnly.resolve("UTGame/CookedPC"));
+        Files.createFile(englishOnly.resolve("UTGame/CookedPC/Startup_int.upk"));
+        assert GameSettings.languageForLaunch(game.toFile(),"DEU",Locale.ENGLISH).equals("DEU");
+        assert GameSettings.languageForLaunch(englishOnly.toFile(),"DEU",Locale.GERMAN).equals("INT");
+        assert GameSettings.languageForLaunch(englishOnly.toFile(),"../INT",Locale.ENGLISH).equals("INT");
+        assert GameSettings.languageForLaunch(game.toFile(),null,Locale.GERMAN).equals("DEU");
         int[] rates=GameSettings.displayRates(new float[]{120.00001f,60.000004f,90,90.01f,Float.NaN,Float.POSITIVE_INFINITY,-1});
         assert Arrays.equals(rates,new int[]{60,90,120});
         assert GameSettings.nearestRate(0,rates)==120&&GameSettings.nearestRate(100,rates)==90&&GameSettings.nearestRate(45,rates)==60;
@@ -310,6 +324,12 @@ public class SettingsCheck {
         assert Arrays.equals(Files.readAllBytes(compatBackup),compatOriginal);
         System.out.println("PASS: actual BaseEngine/DefaultEngine first-run inheritance; legacy seed repair with byte-exact immutable backup; user scalar overrides; +unique/.duplicates/map-package order; valid generated config unchanged");
         assert GameSettings.renderWidth(2400,1080,1080)==2400;
+        File resolutionIni=folder.resolve("resolution-test.ini").toFile();
+        assert Arrays.equals(GameSettings.renderSize(resolutionIni,2340,1080),new int[]{2344,1080});
+        GameSettings.write(resolutionIni,"[SystemSettings]\nResX=1170\nrESy=540\n");
+        assert Arrays.equals(GameSettings.renderSize(resolutionIni,2340,1080),new int[]{1170,540});
+        GameSettings.write(resolutionIni,"[SystemSettings]\nResX=not-a-size\nResY=540\n");
+        assert Arrays.equals(GameSettings.renderSize(resolutionIni,2340,1080),new int[]{2344,1080});
         String nativeVideo=GameSettings.minimum(current,profile,2400,1080,45);
         assert entries(nativeVideo,"SystemSettings","ResY").equals(Arrays.asList("1080"));
         assert entries(nativeVideo,"Engine.GameEngine","MaxSmoothedFrameRate").equals(Arrays.asList("45"));
@@ -345,6 +365,10 @@ public class SettingsCheck {
         assert GameSettings.read(new File(validIni.getParentFile(),"UTGame.ini")).equals(uiGame):"Native options config must be idempotent";
         assert entries(uiGame,"AndroidPort.AndroidPortDataStore","Choices").size()==4;
         assert uiGame.contains("<AndroidPort:executionMode>") && uiGame.contains("Optimal (ARM64)") && uiGame.contains("Exact (x86)");
+        assert uiGame.contains("<AndroidPortValues:deviceVibration>") && uiGame.contains("Device vibration");
+        assert entries(uiGame,"ControllerVibration UTUIDataProvider_MenuOption","DataStoreMarkup").equals(
+            Arrays.asList("<OnlinePlayerData:ProfileData.ControllerVibration>"));
+        assert entries(uiGame,"ControllerVibration UTUIDataProvider_MenuOption","bRemoveOnPC").equals(Arrays.asList("False"));
         assert entries(uiGame,"AndroidPort.AndroidPortDataStore","StringData").isEmpty();
         File runtimeOptions=new File(validIni.getParentFile(),"UTGame.ini");
         GameSettings.write(runtimeOptions,uiGame+"[AndroidPort_editLayout UTUIDataProvider_MenuOption]\nOptionSet=AndroidPort\n"+
@@ -356,11 +380,12 @@ public class SettingsCheck {
         String russianGame=GameSettings.read(new File(validIni.getParentFile(),"UTGame.ini"));
         assert entries(russianGame,"AndroidPort.AndroidPortDataStore","Choices").size()==4;
         assert russianGame.contains("<AndroidPort:executionMode>") && russianGame.contains("Оптимальный (ARM64)") && russianGame.contains("Точный (x86)");
-        assert russianGame.contains("Размер полосы оружия");
+        assert russianGame.contains("Размер полосы оружия") && russianGame.contains("Вибрация устройства");
         assert entries(russianGame,"AndroidPort.AndroidPortDataStore","LayoutCaption").equals(Collections.singletonList("РЕДАКТОР УПРАВЛЕНИЯ"));
         GameSettings.prepareNativeUi(validIni,game.toFile(),folder.toFile(),script,options);
         String englishGame=GameSettings.read(new File(validIni.getParentFile(),"UTGame.ini"));
-        assert !englishGame.contains("Размер полосы оружия") && entries(englishGame,"AndroidPort.AndroidPortDataStore","Choices").size()==4;
+        assert !englishGame.contains("Размер полосы оружия") && !englishGame.contains("Вибрация устройства")
+            && entries(englishGame,"AndroidPort.AndroidPortDataStore","Choices").size()==4;
         assert entries(englishGame,"AndroidPort.AndroidPortDataStore","LayoutCaption").equals(Collections.singletonList("CONTROL LAYOUT"));
         Path legacyProvider=validIni.toPath().resolveSibling("UTGame.before-widescreen-120.ini");
         Path retiredProvider=validIni.toPath().resolveSibling("UTGame.before-widescreen-120.ini.bak");

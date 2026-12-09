@@ -9,7 +9,10 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -21,11 +24,12 @@ final class Spec {
     static final String ASSET = "launcher/port.json", BUILD_ASSET = "launcher/build.json";
 
     static final class Part {
-        String id, folder, marker;
-        Object title;
+        String id, folder, marker, folderGroup = "", fallbackFolder = "";
+        Object title, folderTitle;
         boolean fixed, mount;
         List<String> required = new ArrayList<>();
         List<Glob> needed = new ArrayList<>();
+        Map<String, Object> userFolders = new LinkedHashMap<>();
     }
 
     static final class Distribution {
@@ -34,7 +38,11 @@ final class Spec {
         JSONObject theme;
         List<Part> parts = new ArrayList<>();
         List<String> renderers = new ArrayList<>();
+        List<String> textureFormats;
+        List<String> originalTextureRenderers = new ArrayList<>();
         boolean intro, introDefault;
+
+        boolean readsCache(Mode mode) { return mode.readsCache() && !originalTextureRenderers.contains(mode.id); }
 
         Part part(String id) {
             for (Part p : parts) if (p.id.equals(id)) return p;
@@ -43,16 +51,38 @@ final class Spec {
     }
 
     static final class Mode {
-        String id, kind, title;
+        String id, kind, title, textureCache = "";
+        /* Earlier ids of this mode ("aliases"): a saved choice or a game setting that still names
+           one is read as this mode, so that a port can rename its modes to the common ids
+           (gles, vulkan, vulkan-turnip, vulkan-panvk) without losing the player's choice. */
+        final List<String> aliases = new ArrayList<>();
+        int gles;
+        boolean maintenance1;
+        final List<String> vulkanRequires = new ArrayList<>();
+        List<String> originalFormats = TextureFormats.DXT;
         int vulkan;                   /* VK_MAKE_API_VERSION of the needed Vulkan; 0 none */
         int minSdk;
         int adrenoMin, adrenoMax;     /* Turnip: the Adreno models its driver supports */
-        String driver = "";           /* Turnip: the driver library adrenotools loads */
+        String driver = "";           /* Turnip or PanVK: the driver library adrenotools loads */
         boolean needsBC = true;       /* a Vulkan mode needs BC1-3 (DXT) sampling: the game's textures */
+        /* What the driver check asks of a Vulkan mode (kind vulkan, turnip or panvk): "dxvk" (DXVK's
+           requirements) or "version" (the port's own Vulkan renderer: a driver that loads and offers
+           `vulkan`; BC1-3 only by needsBC). A panvk mode is always checked by version. */
+        String probe = "";
+        /* A bool option of "options" the mode needs on (the port's own renderer behind a switch):
+           while it is off the mode is unavailable and names the option. */
+        String option = "";
         List<String> libraries = new ArrayList<>();
         Object description;
 
-        boolean vulkanKind() { return "vulkan".equals(kind) || "turnip".equals(kind); }
+        boolean vulkanKind() { return "vulkan".equals(kind) || "turnip".equals(kind) || "panvk".equals(kind); }
+
+        String driverKey() { return "turnip".equals(kind) || "panvk".equals(kind) ? kind : "stock"; }
+
+        boolean readsCache() { return textureCache.isEmpty() ? !vulkanKind() || (versionProbe() && !needsBC) : "read".equals(textureCache); }
+
+        /** The driver check asks only for a loading driver of the mode's Vulkan version ("probe": "version"). */
+        boolean versionProbe() { return vulkanKind() && ("version".equals(probe) || ("panvk".equals(kind) && probe.isEmpty())); }
     }
 
     /** A license text the APK carries (an asset file), with the name the player reads. */
@@ -69,11 +99,22 @@ final class Spec {
     static final class Option {
         String key, type, value, extra;
         int defaultMinRamGiB;
-        boolean arm64Only;
+        boolean arm64Only, rendererSetting;
         Object title, hint;
+        /* A bool option's question before the first start while it is off and the player never set
+           it (LauncherActivity.offerOption); null: none. */
+        Object offer;
         List<String> only = new ArrayList<>();
         List<String> choices = new ArrayList<>();
         List<Object> choiceTitles = new ArrayList<>();
+        /* defaultWhen: device-dependent defaults, {detector, value} in order; the first detector that
+           matches (Launch.detector) replaces default before defaultMinRamGiB is considered. */
+        List<String[]> defaultWhen = new ArrayList<>();
+    }
+
+    static final class Folder {
+        String path;
+        Object title, hint;
     }
 
     static final class Category {
@@ -83,15 +124,24 @@ final class Spec {
     }
 
     final JSONObject json;
-    final String label, logTag, storage, github, hooks, textureBackend;
-    final Object title, subtitle, gameFilesHint, optionsHint;
-    final boolean allFilesAccess, localNetwork, updates, autoLaunch;
+    final String label, logTag, storage, github, hooks, textureBackend, gogInstaller, downloadArchivePrefix;
+    final boolean separateTextureCache, performanceHud, textureSection;
+    /** port.json textures.conversionRequired: a renderer that lacks an original format starts only after the
+     *  conversion (no "Not now"; owner's decision of 24 November 2026 for Prey, as Frostpunk's own launcher). */
+    final boolean conversionRequired;
+    final List<String> textureFormats = new ArrayList<>(), etc2Formats = new ArrayList<>(), astcFormats = new ArrayList<>();
+    final Object title, subtitle, gameFilesHint, optionsHint, textureHint;
+    final boolean allFilesAccess, localNetwork, updates, autoLaunch, hyperosNotice;
     final List<String> languages = new ArrayList<>();
     final List<Distribution> distributions = new ArrayList<>();
     final List<Mode> modes = new ArrayList<>();
     final String defaultMode;
+    /** renderers.failureWindowSeconds: how long after the first presented frame a GPU device loss still counts
+     *  as the renderer's failure (RendererFailure), in milliseconds; later it is an ordinary crash. */
+    final long rendererFailureWindowMs;
     final List<String> autoModes = new ArrayList<>(), verifiedModes = new ArrayList<>();
     final List<Option> options = new ArrayList<>();
+    final List<Folder> folders = new ArrayList<>();
     final List<Category> categories = new ArrayList<>();
     final List<License> licenses = new ArrayList<>();
     final JSONObject theme, build;
@@ -121,12 +171,17 @@ final class Spec {
         subtitle = app.opt("subtitle");
         logTag = app.optString("logTag", "Launcher");
         storage = app.optString("storage", "");
+        downloadArchivePrefix = app.optString("downloadArchivePrefix", "");
         github = app.optString("github", "").trim();
         hooks = app.optString("hooks", "");
+        performanceHud = app.optBoolean("performanceHud", false);
+        gogInstaller = app.optString("gogInstaller", "");
         allFilesAccess = app.optBoolean("allFilesAccess", true);
         localNetwork = app.optBoolean("localNetwork", false);
         updates = app.optBoolean("updates", true) && !github.isEmpty();
         autoLaunch = app.optBoolean("autoLaunch", false);
+        /* "gameModeNotice" (on by default) replaced "hyperosNotice", which no longer turns anything on or off. */
+        hyperosNotice = app.optBoolean("gameModeNotice", true);
         strings(app.optJSONArray("languages"), languages);
         if (languages.isEmpty()) languages.add("en");
         JSONArray texts = app.optJSONArray("licenses");
@@ -148,22 +203,33 @@ final class Spec {
                 Mode mode = new Mode();
                 mode.id = m.getString("id");
                 mode.kind = m.optString("kind", "gles");
+                strings(m.optJSONArray("aliases"), mode.aliases);
                 mode.title = m.optString("title", mode.id);
                 mode.description = m.opt("description");
                 mode.vulkan = vulkanVersion(m.optString("vulkan", ""));
+                String gl = m.optString("gles", "");
+                if (gl.matches("[23]\\.[012]")) mode.gles = ((gl.charAt(0) - '0') << 16) | (gl.charAt(2) - '0');
+                mode.textureCache = m.optString("textureCache", "");
+                mode.maintenance1 = m.optBoolean("maintenance1", false);
+                strings(m.optJSONArray("vulkanRequires"), mode.vulkanRequires);
                 mode.minSdk = m.optInt("minSdk", 0);
                 JSONArray adreno = m.optJSONArray("adreno");
                 if (adreno != null) { mode.adrenoMin = adreno.getInt(0); mode.adrenoMax = adreno.getInt(1); }
                 mode.driver = m.optString("driver", "");
-                mode.needsBC = m.optBoolean("needsBC", true);
+                mode.probe = m.optString("probe", "");
+                /* A renderer of the port's own needs BC1-3 only when its mode says so. */
+                mode.needsBC = m.has("needsBC") ? m.optBoolean("needsBC", true) : !mode.versionProbe();
+                mode.option = m.optString("option", "");
                 strings(m.optJSONArray("libraries"), mode.libraries);
                 modes.add(mode);
             }
             defaultMode = renderers.optString("default", modes.isEmpty() ? "" : modes.get(0).id);
             strings(renderers.optJSONArray("auto"), autoModes);
             strings(renderers.optJSONArray("verified"), verifiedModes);
+            rendererFailureWindowMs = 1000L * Math.max(0, renderers.optInt("failureWindowSeconds", RendererFailure.DEFAULT_WINDOW_SECONDS));
         } else {
             defaultMode = "";
+            rendererFailureWindowMs = 1000L * RendererFailure.DEFAULT_WINDOW_SECONDS;
         }
 
         JSONArray list = json.getJSONArray("distributions");
@@ -174,11 +240,16 @@ final class Spec {
             dist.title = d.opt("title") != null ? d.opt("title") : label;
             dist.version = d.optString("version", "");
             dist.activity = d.getString("activity");
+            if (d.has("textureFormats")) {
+                dist.textureFormats = new ArrayList<>();
+                strings(d.getJSONArray("textureFormats"), dist.textureFormats);
+            }
             dist.theme = d.optJSONObject("theme");
             JSONObject intro = d.optJSONObject("intro");
             dist.intro = intro != null;
             dist.introDefault = intro != null && intro.optBoolean("default", true);
             strings(d.optJSONArray("renderers"), dist.renderers);
+            strings(d.optJSONArray("originalTextureRenderers"), dist.originalTextureRenderers);
             if (dist.renderers.isEmpty()) for (Mode m : modes) dist.renderers.add(m.id);
             JSONArray parts = d.getJSONArray("parts");
             for (int j = 0; j < parts.length(); ++j) {
@@ -187,6 +258,9 @@ final class Spec {
                 part.id = p.getString("id");
                 part.title = p.opt("title") != null ? p.opt("title") : part.id;
                 part.folder = p.optString("folder", "{storage}/" + part.id);
+                part.fallbackFolder = p.optString("fallbackFolder", "");
+                part.folderGroup = p.optString("folderGroup", "");
+                part.folderTitle = p.opt("folderTitle") != null ? p.opt("folderTitle") : dist.title;
                 part.fixed = p.optBoolean("fixed", false);
                 part.mount = p.optBoolean("mount", false);
                 strings(p.optJSONArray("required"), part.required);
@@ -195,12 +269,27 @@ final class Spec {
                 List<String> needed = new ArrayList<>();
                 strings(p.optJSONArray("needed"), needed);
                 for (String glob : needed) part.needed.add(new Glob(glob));
+                JSONObject folders = p.optJSONObject("userFolders");
+                if (folders != null) for (Iterator<String> names = folders.keys(); names.hasNext();) {
+                    String path = names.next();
+                    part.userFolders.put(path, folders.isNull(path) ? null : folders.get(path));
+                }
                 dist.parts.add(part);
             }
             if (dist.parts.isEmpty()) throw new JSONException(dist.id + ": no parts");
             distributions.add(dist);
         }
         if (distributions.isEmpty()) throw new JSONException("no distributions");
+
+        JSONArray shown = json.optJSONArray("folders");
+        if (shown != null) for (int i = 0; i < shown.length(); ++i) {
+            JSONObject f = shown.getJSONObject(i);
+            Folder folder = new Folder();
+            folder.path = f.getString("path");
+            folder.title = f.opt("title");
+            folder.hint = f.opt("hint");
+            folders.add(folder);
+        }
 
         JSONArray opts = json.optJSONArray("options");
         if (opts != null) for (int i = 0; i < opts.length(); ++i) {
@@ -211,9 +300,16 @@ final class Spec {
             option.value = String.valueOf(o.opt("default") != null ? o.opt("default") : "");
             option.defaultMinRamGiB = o.optInt("defaultMinRamGiB", 0);
             option.arm64Only = o.optBoolean("arm64Only", false);
+            option.rendererSetting = o.optBoolean("rendererSetting", false);
             option.extra = o.optString("extra", "");
             option.title = o.opt("title") != null ? o.opt("title") : option.key;
             option.hint = o.opt("hint");
+            option.offer = o.opt("offer");
+            JSONArray when = o.optJSONArray("defaultWhen");
+            if (when != null) for (int j = 0; j < when.length(); ++j) {
+                JSONObject rule = when.getJSONObject(j);
+                option.defaultWhen.add(new String[] { rule.getString("os"), String.valueOf(rule.get("value")) });
+            }
             strings(o.optJSONArray("only"), option.only);
             JSONArray choices = o.optJSONArray("choices");
             if (choices != null) for (int j = 0; j < choices.length(); ++j) {
@@ -239,7 +335,18 @@ final class Spec {
             categories.add(category);
         }
         JSONObject textures = json.optJSONObject("textures");
+        textureSection = textures != null;
         textureBackend = textures != null ? textures.optString("backend", "") : "";
+        textureHint = textures != null ? textures.opt("hint") : null;
+        if (textures != null) {
+            strings(textures.optJSONArray("formats"), textureFormats);
+            if (textureFormats.isEmpty() && !textures.has("formats") && !textureBackend.isEmpty()) textureFormats.addAll(TextureFormats.DXT);
+            readCacheFormats(textures, "etc2Formats", etc2Formats, TextureFormats.ETC2);
+            readCacheFormats(textures, "astcFormats", astcFormats, TextureFormats.ASTC);
+            if (textures.has("formats") || !textureFormats.isEmpty()) for (Mode mode : modes) mode.originalFormats = textureFormats;
+        }
+        separateTextureCache = textures != null && textures.optBoolean("separateCache", false);
+        conversionRequired = textures != null && textures.optBoolean("conversionRequired", false);
     }
 
     Distribution distribution(String id) {
@@ -247,8 +354,11 @@ final class Spec {
         return null;
     }
 
+    List<String> formats(Distribution d) { return d.textureFormats != null ? d.textureFormats : textureFormats; }
+
     Mode mode(String id) {
         for (Mode m : modes) if (m.id.equals(id)) return m;
+        for (Mode m : modes) if (m.aliases.contains(id)) return m;
         return null;
     }
 
@@ -277,6 +387,17 @@ final class Spec {
         return Collections.unmodifiableList(result);
     }
 
+    Option option(String key) {
+        for (Option o : options) if (o.key.equals(key)) return o;
+        return null;
+    }
+
+    /** Whether a renderer mode needs this option on (its "option"): changing it changes the modes. */
+    boolean modesNeed(String key) {
+        for (Mode m : modes) if (m.option.equals(key)) return true;
+        return false;
+    }
+
     /** "1.3" → VK_MAKE_API_VERSION(0, 1, 3, 0), the form PackageManager's Vulkan features use. */
     static int vulkanVersion(String text) {
         if (text.isEmpty()) return 0;
@@ -287,6 +408,19 @@ final class Spec {
 
     private static void strings(JSONArray array, List<String> out) throws JSONException {
         if (array != null) for (int i = 0; i < array.length(); ++i) out.add(array.getString(i));
+    }
+
+    private static void readCacheFormats(JSONObject textures, String key, List<String> out, List<String> defaults) throws JSONException {
+        if (!textures.has(key)) { out.addAll(defaults); return; }
+        JSONArray names = textures.optJSONArray(key);
+        if (names == null) throw new JSONException("textures." + key + " must list known format names");
+        boolean allowAstc = "astcFormats".equals(key);
+        for (int i = 0; i < names.length(); ++i) {
+            Object name = names.opt(i);
+            if (!(name instanceof String) || !TextureFormats.cacheFormat((String)name, allowAstc))
+                throw new JSONException("textures." + key + " contains an unknown format " + name);
+            out.add((String)name);
+        }
     }
 
     static String asset(Context context, String name) throws IOException {

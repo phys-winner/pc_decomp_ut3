@@ -1,4 +1,4 @@
-"""HOST-check the FPS counter's numbers (android/app/src/org/ut3/port/FpsCounter.java).
+"""HOST-check the FPS counter's numbers (shared launcher's FpsCounter.java).
 
 DXVK 2.4.1's HudFpsItem and HudFrameTimeItem (src/dxvk/hud/dxvk_hud_item.cpp) and encodeSrgb
 (src/dxvk/hud/shaders/hud_frag_common.glsl) are transcribed below in float32 arithmetic; FpsCounter (plain
@@ -16,18 +16,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 CHECK = r'''
-package org.ut3.port;
+package port.launcher;
 import java.util.*;
 public class FpsCounterCheck {
     static void eq(Object got, Object want) {
         if (!String.valueOf(got).equals(String.valueOf(want))) throw new AssertionError("got <" + got + "> want <" + want + ">");
     }
     static void system() {
-        Map<String, String> probe = FpsCounter.properties("google/frankel|6:1|\nstock.status=ok\nstock.device=PowerVR D-Series DXT-48-1536 MC1\n"
-            + "stock.driver=PowerVR D-Series Vulkan Driver 26.1@7036548\nstock.api=1.4.344\nnot a pair\n");
-        eq(probe.get("stock.device"), "PowerVR D-Series DXT-48-1536 MC1");
-        eq(probe.get("stock.api"), "1.4.344");
-        eq(probe.size(), 4);
         eq(FpsCounter.shorten("Mali-G715 v1.r54p3-00eac0.03d8d836cbf5c9f29d765e58a6bdfb98", 20), "Mali-G715 v1.r54p3-…");
         eq(FpsCounter.shorten("short", 20), "short");
         eq(FpsCounter.clocks(new long[]{729000, 921000, 921000, 2342000}), "0.73 · 0.92 · 0.92 · 2.34 GHz");
@@ -54,9 +49,9 @@ public class FpsCounterCheck {
         eq(FpsCounter.thermal(3, 1.04f, 1), "severe · 104% of the limit · mode standard");
         eq(FpsCounter.thermal(0, Float.NaN, 0), "none");
         eq(FpsCounter.thermal(9, 0.5f, 2), "unknown · 50% of the limit · mode performance");
-        eq(FpsCounter.battery(78, 100, 334, 4012, -850000, false), "78% · 33.4 °C · 3.4 W");
-        eq(FpsCounter.battery(50, 200, 301, 4400, 1200000, true), "25% · 30.1 °C · 5.3 W · charging");
-        eq(FpsCounter.battery(-1, -1, Integer.MIN_VALUE, 0, Integer.MIN_VALUE, false), "");
+        eq(FpsCounter.battery(78, 100, 334), "78% · 33.4 °C");
+        eq(FpsCounter.battery(50, 200, 301), "25% · 30.1 °C");
+        eq(FpsCounter.battery(-1, -1, Integer.MIN_VALUE), "");
         eq(FpsCounter.screen(2424, 1080, 120.00001f, 60), "2424x1080 · 120 Hz · limit 60 FPS");
         eq(FpsCounter.screen(2944, 1840, 0, 0), "2944x1840");
         eq(FpsCounter.cpuRangeCount("0-7"), 8);
@@ -121,12 +116,12 @@ class FpsCounterTest(unittest.TestCase):
         source = cls.folder / "FpsCounterCheck.java"
         source.write_text(CHECK, encoding="utf-8")
         subprocess.run([java / "javac.exe", "--release", "8", "-encoding", "UTF-8", "-d", cls.folder,
-                        ROOT / "android/app/src/org/ut3/port/FpsCounter.java", source], check=True, capture_output=True)
+                        Path(os.environ.get("PORT_LAUNCHER", ROOT / "android/launcher")) / "android/src/port/launcher/FpsCounter.java", source], check=True, capture_output=True)
         cls.java = java / "java.exe"
 
     def run_check(self, *args):
         result = subprocess.run([self.java, "-ea", "-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-cp", self.folder,
-                                 "org.ut3.port.FpsCounterCheck", *args], capture_output=True, timeout=60)
+                                 "port.launcher.FpsCounterCheck", *args], capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         return result.stdout.decode("utf-8").splitlines()
 

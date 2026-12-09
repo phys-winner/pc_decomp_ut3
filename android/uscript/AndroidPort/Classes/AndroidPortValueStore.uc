@@ -27,6 +27,7 @@ event GetSupportedScriptFields(out array<UIDataProviderField> out_Fields)
     AddScriptField(out_Fields, 'touchLeftHanded', DATATYPE_Property);
     AddScriptField(out_Fields, 'touchInvertY', DATATYPE_Property);
     AddScriptField(out_Fields, 'touchWasd', DATATYPE_Property);
+    AddScriptField(out_Fields, 'deviceVibration', DATATYPE_Property);
     AddScriptField(out_Fields, 'touchVisible', DATATYPE_Property);
     AddScriptField(out_Fields, 'touchWeaponSwipe', DATATYPE_Property);
     AddScriptField(out_Fields, 'touchWeaponButtonSwipe', DATATYPE_Property);
@@ -94,6 +95,7 @@ event bool GetFieldValue(string FieldName, out UIProviderScriptFieldValue FieldV
     case 'touchLeftHanded': FieldValue.StringValue = Settings.touchLeftHanded ? "1" : "0"; return true;
     case 'touchInvertY': FieldValue.StringValue = Settings.touchInvertY ? "1" : "0"; return true;
     case 'touchWasd': FieldValue.StringValue = Settings.touchWasd ? "1" : "0"; return true;
+    case 'deviceVibration': FieldValue.StringValue = Settings.deviceVibration ? "1" : "0"; return true;
     case 'touchVisible': FieldValue.StringValue = Settings.touchVisible ? "1" : "0"; return true;
     case 'touchWeaponSwipe': FieldValue.StringValue = Settings.touchWeaponSwipe ? "1" : "0"; return true;
     case 'touchWeaponButtonSwipe': FieldValue.StringValue = Settings.touchWeaponButtonSwipe ? "1" : "0"; return true;
@@ -139,6 +141,7 @@ event bool SetFieldValue(string FieldName, const out UIProviderScriptFieldValue 
         case 'touchLeftHanded': Settings.touchLeftHanded = Enabled; break;
         case 'touchInvertY': Settings.touchInvertY = Enabled; break;
         case 'touchWasd': Settings.touchWasd = Enabled; break;
+        case 'deviceVibration': Settings.deviceVibration = Enabled; break;
         case 'touchVisible': Settings.touchVisible = Enabled; break;
         case 'touchWeaponSwipe': Settings.touchWeaponSwipe = Enabled; break;
         case 'touchWeaponButtonSwipe': Settings.touchWeaponButtonSwipe = Enabled; break;

@@ -61,12 +61,12 @@
     "reference/openal-soft/openal-soft-1.25.2.tar.gz": "6a3e5f80058ecf994a6885d7db5013629a259c659ab40a6f17db8963ceb211b2",
     "reference/oboe/provenance.json": "7ca7dcb2deef2eea977dc6a327e1b0feba952da25b158dfc084834bbf8fc544f",
     "reference/oboe/oboe-1.11.0.tar.gz": "1694a9756d6b3f9385c57ef6e67e516dfd519accc3c42f3834c8f95f6c3a0301",
-    "reference/audio-runtime/rebuild/build_native_audio.py": "f2edf5e1a6bc941555cea462d0465ef4311e22f6d58d2b79d3a6cb859800aec7",
+    "reference/audio-runtime/rebuild/build_native_audio.py": "f3c8991d6ec65037c999fec29fa411c2a88118b9447f5149c8499ce692834a06",
     "reference/audio-runtime/rebuild/android/audio/metrics.h": "391c8c70e3f0762b0a61ee7a83360d0a42a304d5f24cf16582b18906874d4d55",
     "reference/audio-runtime/rebuild/android/audio/metrics.cpp": "cc1dceba75c1633a512292a04e617a9274efa97d9b0946d7e05b268b515890f2",
     "reference/audio-runtime/rebuild/android/audio/native_probe.cpp": "ed878e964ad31b7bcf6b6b7553413adc1402ef6816a7adb4fa4688979a981d0c",
     "reference/audio-runtime/arm64-v8a/libc++_shared.so": "f9992c4ba6b7c5a716e3a202fceb1ce029d6a2b0605838ac6b3219f489dd7970",
-    "reference/audio-runtime/arm64-v8a/libopenal.so": "0c628d5326314a471c0f230a64f64cba8729369aa433d2f3e193852ee2ee2af7",
+    "reference/audio-runtime/arm64-v8a/libopenal.so": "aff6b710502c8bf075b99febb3fe294c5ef09fdfce9f75ca0e9c6a61d86210a0",
     "reference/audio-runtime/licenses/fmt-LICENSE.txt": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
     "reference/audio-runtime/licenses/GSL-LICENSE.txt": "4c21dc82a1c7186ea754fd59d504c00947953a3401fe8e24eaa44109ef8e2555",
     "reference/audio-runtime/licenses/Oboe-LICENSE.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
@@ -96,7 +96,7 @@
   "upstream_recipe": "reference/audio-runtime/rebuild/build_native_audio.py",
   "configuration": {
     "abi": "arm64-v8a",
-    "api": 30,
+    "api": 26,
     "NEON": true,
     "AAudio_only": true,
     "capture_exposed": false,
@@ -109,5 +109,6 @@
     "EAX": "1-5 over native OpenAL Soft, four auxiliary sends",
     "output": "Oboe AAudio",
     "mixer": "ARM64 CPU / NEON"
-  }
+  },
+  "api26_rebuild": "libopenal.so rebuilt on 24 November 2026 from the same pinned OpenAL Soft 1.25.2 and Oboe 1.11.0 sources with ANDROID_PLATFORM=android-26 (emulated TLS, inline C11 tss): it loads from Android 8.0. upstream-build-receipt.json still describes the imported API 30 build."
 }

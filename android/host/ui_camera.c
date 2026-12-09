@@ -4,12 +4,31 @@
 
 extern void __real_sub_00486270(void);
 extern void __real_sub_00C85710(void);
+extern void __real_sub_006BD790(void);
 extern int void_machine_is_owned(void);
 
 static int camera_projection_ready;
 typedef struct { uint32_t stack,frame,player; } camera_call_scope;
 static _Thread_local camera_call_scope camera_call;
 static _Thread_local uint64_t camera_frame;
+/* FSceneView is copied for the render thread. Match the copied projection
+ * instead of the view address, keeping recent views for the render lag. */
+static uint32_t wide_projections[8][2];
+static unsigned next_projection;
+
+static int is_wide_projection(uint32_t x, uint32_t y)
+{
+    for (unsigned index = 0; index < 8; ++index)
+        if (wide_projections[index][0] == x && wide_projections[index][1] == y)
+            return 1;
+    return 0;
+}
+
+static double hor_plus_half_angle(double half, double width, double height)
+{
+    double aspect = width / height;
+    return aspect > 4.0 / 3.0 ? atan(tan(half) * aspect / (4.0 / 3.0)) : half;
+}
 
 /* Same trusted frame boundary as HUD cleanup, including a nonlocal unwind. */
 void void_ui_camera_frame_begin(void)
@@ -56,7 +75,7 @@ static int camera_projection_pinned(void)
 void __wrap_sub_00486270(void)
 {
     int saved_errno=errno,entered=0;
-    uint32_t stack=g_esp,return_site,original_half=0;
+    uint32_t stack=g_esp,projection=g_ecx,return_site,original_half=0;
     if(void_machine_is_owned()&&camera_call.stack==stack&&camera_call.frame==g_ebp&&
        camera_call.player&&camera_call.player==g_ebx&&stack<=UINT32_MAX-0x1C8u&&
        void_vm_readable(stack,20)) {
@@ -69,13 +88,10 @@ void __wrap_sub_00486270(void)
             if(isfinite(args[0])&&args[0]>0&&args[0]<1.5707963267948966&&
                isfinite(args[1])&&args[1]>0&&isfinite(args[2])&&args[2]>0&&
                isfinite(args[3])&&args[3]>0) {
-                double aspect=(double)args[1]/args[2];
-                if(aspect>4.0/3.0) {
-                    float half=(float)atan(tan((double)args[0])*aspect/(4.0/3.0));
-                    if(isfinite(half)&&half>args[0]&&half<1.5707963267948966) {
-                        memcpy(&original_half,GPTR(stack+4),4);
-                        memcpy(GPTR(stack+4),&half,4);entered=1;
-                    }
+                float half=(float)hor_plus_half_angle(args[0],args[1],args[2]);
+                if(isfinite(half)&&half>args[0]&&half<1.5707963267948966) {
+                    memcpy(&original_half,GPTR(stack+4),4);
+                    memcpy(GPTR(stack+4),&half,4);entered=1;
                 }
             }
         }
@@ -83,9 +99,55 @@ void __wrap_sub_00486270(void)
     errno=saved_errno;
     __real_sub_00486270();
     if(entered) {
-        /* This pinned leaf has no calls/yields; restore only its input slot. */
+        /* This pinned leaf has no calls/yields; keep the projection and restore its input. */
         saved_errno=errno;
+        uint32_t x = MEM32(projection), y = MEM32(projection + 0x14);
+        if (!is_wide_projection(x, y)) {
+            wide_projections[next_projection][0] = x;
+            wide_projections[next_projection][1] = y;
+            next_projection = (next_projection + 1) % 8;
+        }
         memcpy(GPTR(stack+4),&original_half,4);
         errno=saved_errno;
+    }
+}
+
+/* The weapon proxy replaces the scene projection with its own FOV. Apply the
+ * same horizontal expansion the particle and projectile draws get from the scene. */
+void __wrap_sub_006BD790(void)
+{
+    enum { VIEW_WIDTH = 0x2C, PROJECTION_X = 0x90, PROJECTION_Y = 0xA4, PROJECTION_W = 0xBC, PROXY_FOV = 0xB4 };
+    static const double radians_per_half_degree = 0.008726646259971648;
+    int saved_errno = errno, adjusted = 0;
+    uint32_t field = g_ecx + PROXY_FOV;
+    float original;
+    if (void_machine_is_owned() && g_ecx && field > g_ecx &&
+        g_esp <= UINT32_MAX - 8 && void_vm_readable(g_esp + 4, 4) &&
+        void_vm_writable(field, 4)) {
+        uint32_t view = MEM32(g_esp + 4);
+        if (view && view <= UINT32_MAX - (PROJECTION_W + 4) &&
+            void_vm_readable(view, PROJECTION_W + 4) && MEM32(view + PROJECTION_W) == 0x3F800000u &&
+            is_wide_projection(MEM32(view + PROJECTION_X), MEM32(view + PROJECTION_Y))) {
+            float size[2];
+            memcpy(size, GPTR(view + VIEW_WIDTH), sizeof size);
+            memcpy(&original, GPTR(field), sizeof original);
+            if (isfinite(original) && original > 0 && original < 180 &&
+                isfinite(size[0]) && isfinite(size[1]) && size[0] > 0 && size[1] > 0) {
+                float wide = (float)(hor_plus_half_angle(original * radians_per_half_degree,
+                    size[0], size[1]) / radians_per_half_degree);
+                if (wide > original && wide < 180) {
+                    memcpy(GPTR(field), &wide, sizeof wide);
+                    adjusted = 1;
+                }
+            }
+        }
+    }
+    errno = saved_errno;
+    __real_sub_006BD790();
+    if (adjusted) {
+        /* The original calculates matrices only; the proxy retains its authored FOV. */
+        saved_errno = errno;
+        memcpy(GPTR(field), &original, sizeof original);
+        errno = saved_errno;
     }
 }

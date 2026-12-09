@@ -7,6 +7,7 @@
 #include <ucontext.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #ifdef __ANDROID__
@@ -84,14 +85,165 @@ void void_regs_load(const void_regs *r)
 /* --------------------------------------------------------------- logging */
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
 static FILE *log_file;
+/* BioShock's session-log writer: shared-storage writes can stall a guest thread
+ * holding the machine. Queue up to 1 MiB and drain every 20 ms; logcat remains
+ * immediate. Flush/fatal/overflow paths drain synchronously. A failed writer
+ * start falls back to synchronous writes, without adding a user option. */
+#define LOG_RING_SIZE (1u << 20)
+static char log_ring[LOG_RING_SIZE];
+static uint64_t log_ring_head;        /* produced; log_lock */
+static uint64_t log_ring_tail;        /* written; drain claim (atomic reads elsewhere) */
+static pthread_mutex_t log_drain_lock = PTHREAD_MUTEX_INITIALIZER;
+static int log_fd = -1;
+static pthread_once_t log_writer_once = PTHREAD_ONCE_INIT;
+static int log_writer_running;
+static int log_crash_mode;
+/* Every consumer and descriptor replacement owns this lock-free claim. A signal
+ * must skip a busy claim, including when it interrupted its current owner. */
+static int log_drain_claim;
+_Static_assert(__atomic_always_lock_free(sizeof(int), 0), "signal claim must be lock-free");
+static uint64_t log_dropped_bytes; /* log_lock; incoming bytes dropped on saturation/reopen */
+
+static int log_try_claim(void)
+{
+    int expected = 0;
+    return __atomic_compare_exchange_n(&log_drain_claim, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+static void log_claim_wait(void)
+{
+    while (!log_try_claim()) {
+        struct timespec delay = { 0, 1000000 };
+        nanosleep(&delay, NULL);
+    }
+}
+
+static void log_unclaim(void)
+{
+    __atomic_store_n(&log_drain_claim, 0, __ATOMIC_RELEASE);
+}
+
+static size_t log_write_all(int fd, const char *data, size_t length)
+{
+    size_t written = 0;
+    unsigned interrupted = 0;
+    while (written < length) {
+        ssize_t n = write(fd, data + written, length - written);
+        if (n < 0 && errno == EINTR && ++interrupted < 8) continue;
+        if (n <= 0) break;
+        interrupted = 0;
+        written += (size_t)n;
+    }
+    return written;
+}
+
+/* Both the normal drain mutex and the descriptor/ring claim are held. */
+static void log_drain_locked(void)
+{
+    uint64_t head = __atomic_load_n(&log_ring_head, __ATOMIC_ACQUIRE), tail = __atomic_load_n(&log_ring_tail, __ATOMIC_ACQUIRE);
+    int fd = __atomic_load_n(&log_fd, __ATOMIC_ACQUIRE);
+    while (tail < head && fd >= 0) {
+        size_t at = (size_t)(tail % LOG_RING_SIZE), n = (size_t)(head - tail);
+        if (n > LOG_RING_SIZE - at) n = LOG_RING_SIZE - at;
+        size_t written = log_write_all(fd, log_ring + at, n);
+        tail += written;
+        if (written != n) break;
+    }
+    __atomic_store_n(&log_ring_tail, tail, __ATOMIC_RELEASE);
+}
+
+static void log_drain(void)
+{
+    pthread_mutex_lock(&log_drain_lock);
+    log_claim_wait();
+    log_drain_locked();
+    log_unclaim();
+    pthread_mutex_unlock(&log_drain_lock);
+}
+
+static void *log_writer(void *unused)
+{
+    (void)unused;
+    extern int void_native_worker_affinity_apply(void);
+    (void)void_native_worker_affinity_apply();   /* not the guest core it was created from */
+    for (;;) {
+        struct timespec delay = { 0, 20000000 };
+        nanosleep(&delay, NULL);
+        if (__atomic_load_n(&log_ring_tail, __ATOMIC_ACQUIRE) != __atomic_load_n(&log_ring_head, __ATOMIC_ACQUIRE))
+            log_drain();
+    }
+    return NULL;
+}
+
+static void log_writer_start(void)
+{
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, log_writer, NULL)) {
+        log_writer_running = 1;
+        pthread_detach(thread);
+    }
+}
+
+/* Optional signal-time session copy. Keep tail unchanged (duplicates are OK),
+ * but reserve pending slots and the descriptor until all copies finish. */
+static void log_drain_from_signal(const char *text, size_t length)
+{
+    if (!log_try_claim()) return;
+    int fd = __atomic_load_n(&log_fd, __ATOMIC_ACQUIRE);
+    uint64_t tail = __atomic_load_n(&log_ring_tail, __ATOMIC_ACQUIRE);
+    uint64_t head = __atomic_load_n(&log_ring_head, __ATOMIC_ACQUIRE);
+    if (fd >= 0 && tail <= head && head - tail <= LOG_RING_SIZE) {
+        while (tail < head) {
+            size_t at = (size_t)(tail % LOG_RING_SIZE), n = (size_t)(head - tail);
+            if (n > LOG_RING_SIZE - at) n = LOG_RING_SIZE - at;
+            size_t written = log_write_all(fd, log_ring + at, n);
+            tail += written;
+            if (written != n) break;
+        }
+        log_write_all(fd, text, length);
+    }
+    log_unclaim();
+}
+
+/* log_lock held. Queue first even in synchronous mode so short/error writes
+ * retain their suffix. A full ring drops the new line, never pending bytes. */
+static void log_file_line(const char *line, size_t length)
+{
+    if (log_fd < 0) return;
+    pthread_once(&log_writer_once, log_writer_start);
+    uint64_t head = __atomic_load_n(&log_ring_head, __ATOMIC_RELAXED);
+    if (length >= LOG_RING_SIZE) { log_dropped_bytes += length + 1; return; }
+    if (head - __atomic_load_n(&log_ring_tail, __ATOMIC_ACQUIRE) + length + 1 > LOG_RING_SIZE) log_drain();
+    if (head - __atomic_load_n(&log_ring_tail, __ATOMIC_ACQUIRE) + length + 1 > LOG_RING_SIZE) {
+        log_dropped_bytes += length + 1;
+        return;
+    }
+    size_t at = (size_t)(head % LOG_RING_SIZE), n = length;
+    if (n > LOG_RING_SIZE - at) n = LOG_RING_SIZE - at;
+    memcpy(log_ring + at, line, n);
+    memcpy(log_ring, line + n, length - n);
+    log_ring[(head + length) % LOG_RING_SIZE] = '\n';
+    __atomic_store_n(&log_ring_head, head + length + 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&log_crash_mode, __ATOMIC_RELAXED) || !log_writer_running) log_drain();
+}
+
 #include "crash.inc"
 
 void void_log_open(const char *path)
 {
     pthread_mutex_lock(&log_lock);
+    pthread_mutex_lock(&log_drain_lock);
+    log_claim_wait();
+    log_drain_locked();   /* flush the old file before closing its descriptor */
+    uint64_t head = __atomic_load_n(&log_ring_head, __ATOMIC_ACQUIRE);
+    log_dropped_bytes += head - __atomic_load_n(&log_ring_tail, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&log_ring_tail, head, __ATOMIC_RELEASE); /* never send old-file bytes to the new file */
+    __atomic_store_n(&log_fd, -1, __ATOMIC_RELEASE);
     if (log_file) fclose(log_file);
     log_file = path ? fopen(path, "w") : NULL;
-    if (log_file) setvbuf(log_file, NULL, _IOLBF, 0);
+    __atomic_store_n(&log_fd, log_file ? fileno(log_file) : -1, __ATOMIC_RELEASE);
+    log_unclaim();
+    pthread_mutex_unlock(&log_drain_lock);
     pthread_mutex_unlock(&log_lock);
     if (path) void_crash_open(path);
 }
@@ -101,8 +253,10 @@ static void log_va(const char *fmt, va_list ap)
     char line[2048];
     vsnprintf(line, sizeof line, fmt, ap);
     pthread_mutex_lock(&log_lock);
-    fprintf(stderr, "%s\n", line);
-    if (log_file) fprintf(log_file, "%s\n", line);
+#ifndef UT3_ANDROID_APP
+    fprintf(stderr, "%s\n", line);   /* Android app stderr has no useful destination. */
+#endif
+    if (log_file) log_file_line(line, strlen(line));
 #ifdef __ANDROID__
     __android_log_write(ANDROID_LOG_INFO, "UT3", line);
 #endif
@@ -120,8 +274,10 @@ void void_log(const char *fmt, ...)
 void void_log_flush(void)
 {
     pthread_mutex_lock(&log_lock);
+#ifndef UT3_ANDROID_APP
     fflush(stderr);
-    if (log_file) fflush(log_file);
+#endif
+    log_drain();
     pthread_mutex_unlock(&log_lock);
 }
 
@@ -302,6 +458,9 @@ static __attribute__((noinline)) recomp_func_t site_big_miss(recomp_icache_t *si
     return fn;
 }
 
+extern int void_guest_hot_icache;
+extern void void_guest_hot_switch_init(void);
+
 recomp_func_t void_resolve_site(recomp_icache_t *site, uint32_t va)
 {
     const uint32_t fills = site->fills, key = ~va;
@@ -309,13 +468,33 @@ recomp_func_t void_resolve_site(recomp_icache_t *site, uint32_t va)
     if (fills & SITE_EXT) {
         site_ext *x = &site_exts[fills & SITE_INDEX];
         for (uint32_t i = 0; i < SITE_EXT_SLOTS; ++i)
-            if (x->key[i] == key) { ++x->hits; return x->fn[i]; }
+            if (x->key[i] == key) {
+                /* Repeated runs of the most recent target should hit the
+                 * caller's inline cache. Swap rather than duplicate: all five
+                 * cached targets remain available and flush still clears them. */
+                const recomp_func_t fn = x->fn[i];
+                if (void_guest_hot_icache) {
+                    x->key[i] = site->key;
+                    x->fn[i] = site->fn;
+                    site->fn = fn;
+                    site->key = key;
+                }
+                ++x->hits;
+                return fn;
+            }
         return site_ext_miss(site, x, va);
     }
     if (fills & SITE_BIG) {
         const uint32_t index = fills & SITE_INDEX;
         const site_big_entry *e = &site_bigs[index].e[site_big_slot(va)];
-        if (e->key == key) { ++site_big_hits[index]; return e->fn; }
+        if (e->key == key) {
+            if (void_guest_hot_icache) {
+                site->fn = e->fn;
+                site->key = key;
+            }
+            ++site_big_hits[index];
+            return e->fn;
+        }
         return site_big_miss(site, index, va);
     }
     if (!fills) return site_first(site, va);
@@ -326,6 +505,7 @@ recomp_func_t void_resolve_site(recomp_icache_t *site, uint32_t va)
 void void_site_cache_init(void);
 void void_site_cache_init(void)
 {
+    void_guest_hot_switch_init();
     char path[1100];
     snprintf(path, sizeof path, "%s/site-cache", void_data_dir());
     FILE *file = fopen(path, "rb");
@@ -563,25 +743,120 @@ static void_fn trace_wrap(uint32_t va, void_fn fn)
     return fn;
 }
 
+/* userdata/rhi-trap (and rhi-strict) share the count_thunks==0 fast-path compare.
+ * 0 = fast path. Bit 0 is VOID_COUNT_THUNKS. Bit 1 forces resolve_slow while the
+ * trap is on. An absent file leaves the bit clear, so void_resolve stays one compare. */
+int rhi_route_trap;
+static int rhi_route_switches_ready;
+uint64_t rhi_route_legacy_fallbacks;
+static _Atomic uint64_t route_device_calls, route_resource_calls;
+static uint64_t resolve_slow_entries;
+static uint8_t resolve_route[1u << RESOLVE_CACHE_BITS];
+
+uint64_t rhi_route_device_calls_load(void)
+{
+    return atomic_load_explicit(&route_device_calls, memory_order_relaxed);
+}
+uint64_t rhi_route_resource_calls_load(void)
+{
+    return atomic_load_explicit(&route_resource_calls, memory_order_relaxed);
+}
+uint64_t rhi_route_legacy_fallbacks_load(void)
+{
+    return __atomic_load_n(&rhi_route_legacy_fallbacks, __ATOMIC_RELAXED);
+}
+uint64_t rhi_route_slow_entries(void) { return resolve_slow_entries; }
+
+static int route_switch_file(const char *name)
+{
+    char path[1100];
+    const char *dir = void_data_dir();
+    FILE *file;
+    if (!dir || !dir[0]) return 0;
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    file = fopen(path, "rb");
+    if (!file) return 0;
+    fclose(file);
+    return 1;
+}
+
+int rhi_route_read_switches(void)
+{
+    if (route_switch_file("rhi-strict")) return 2;
+    if (route_switch_file("rhi-trap")) return 1;
+    return 0;
+}
+
+void rhi_route_arm(int mode)
+{
+    rhi_route_switches_ready = 1;
+    if (mode > rhi_route_trap) rhi_route_trap = mode;
+    if (rhi_route_trap && count_thunks >= 0 && (count_thunks & 2) == 0) count_thunks |= 2;
+}
+
+/* 1 = IDirect3D9 / IDirect3DDevice9, 2 = any other IDirect3D*, 3 = not a D3D thunk.
+ * Names are the void_thunk strings ("IDirect3DDevice9#17"), not dsound, dinput or Bink. */
+static uint8_t route_tag(uint32_t va)
+{
+    const char *name = void_thunk_name(va);
+    const char *hash;
+    size_t n;
+    if (!name || strncmp(name, "IDirect3D", 9) != 0) return 3;
+    hash = strchr(name, '#');
+    n = hash ? (size_t)(hash - name) : strlen(name);
+    if ((n == 10 && memcmp(name, "IDirect3D9", 10) == 0) ||
+        (n == 16 && memcmp(name, "IDirect3DDevice9", 16) == 0))
+        return 1;
+    return 2;
+}
+
+static void route_account(uint32_t slot, uint32_t va)
+{
+    uint8_t kind = resolve_route[slot];
+    if (kind == 1) atomic_fetch_add_explicit(&route_device_calls, 1, memory_order_relaxed);
+    else if (kind == 2) atomic_fetch_add_explicit(&route_resource_calls, 1, memory_order_relaxed);
+    else return;
+    if (rhi_route_trap >= 2) {
+        const char *name = void_thunk_name(va);
+        void_fatal("rhi-strict %s caller %08X", name ? name : "?", g_cur_func);
+    }
+}
+
 static __attribute__((noinline)) recomp_func_t resolve_slow(uint32_t va)
 {
+    ++resolve_slow_entries;
     void_module_prepare_call(va);
     if (__builtin_expect(count_thunks != 0, 0)) {
         if (count_thunks < 0) {
             const char *env = getenv("VOID_COUNT_THUNKS");
             count_thunks = env && *env == '1';
             if (count_thunks) thunk_calls = (uint32_t *)calloc(MAX_THUNKS, sizeof *thunk_calls);
+            if (!rhi_route_trap && !rhi_route_switches_ready) {
+                rhi_route_trap = rhi_route_read_switches();
+                rhi_route_switches_ready = 1;
+            }
+            if (rhi_route_trap) count_thunks |= 2;
         }
-        if (count_thunks && va >= GUEST_THUNK_BASE && va < GUEST_THUNK_BASE + 16u * thunk_count)
+        if ((count_thunks & 1) && va >= GUEST_THUNK_BASE && va < GUEST_THUNK_BASE + 16u * thunk_count)
             ++thunk_calls[(va - GUEST_THUNK_BASE) >> 4];
     }
     uint32_t slot = resolve_slot(va);
-    if (__builtin_expect(resolve_cache[slot].va == va && va, 1)) return (recomp_func_t)resolve_cache[slot].fn;
+    if (__builtin_expect(resolve_cache[slot].va == va && va, 1)) {
+        if (rhi_route_trap) {
+            if (!resolve_route[slot]) resolve_route[slot] = route_tag(va);
+            route_account(slot, va);
+        }
+        return (recomp_func_t)resolve_cache[slot].fn;
+    }
     void_fn fn = void_dispatch_find(va);
     if (__builtin_expect(fn != NULL, 1)) {
         if (__builtin_expect(trace_n != 0, 0)) fn = trace_wrap(va, fn);
         resolve_cache[slot].fn = fn;
         resolve_cache[slot].va = va;
+        if (rhi_route_trap) {
+            resolve_route[slot] = route_tag(va);
+            route_account(slot, va);
+        } else resolve_route[slot] = 0;
         return (recomp_func_t)fn;
     }
     if (va == RECOMP_RETADDR) void_lift_trap(va, "return-address marker used as a call target");
@@ -664,6 +939,7 @@ _Noreturn void void_fatal(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(message, sizeof message, fmt, ap);
     va_end(ap);
+    __atomic_store_n(&log_crash_mode, 1, __ATOMIC_RELAXED);
     void_crash_record(message);
     void_log("[void] FATAL: %s", message);
     if (!atomic_exchange(&dumping, 1)) {
@@ -726,7 +1002,7 @@ static void log_code_address(const char *what, uintptr_t pc)
     }
 }
 
-static void log_host_backtrace(const void *context)
+static __attribute__((unused)) void log_host_backtrace(const void *context)
 {
 #if defined(__aarch64__)
     const ucontext_t *uc = (const ucontext_t *)context;

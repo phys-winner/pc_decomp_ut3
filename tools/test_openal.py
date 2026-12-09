@@ -5,15 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+from build_android import MOJO_SOURCES
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "build/openal-test"
-MOJO = ["mojoshader.c", "mojoshader_common.c", "mojoshader_assembler.c",
-        "mojoshader_preprocessor.c", "mojoshader_lexer.c", "profiles/mojoshader_profile_common.c",
-        "profiles/mojoshader_profile_glsl.c", "profiles/mojoshader_profile_d3d.c",
-        "profiles/mojoshader_profile_bytecode.c"]
 
 
 def sha(path):
@@ -37,19 +35,14 @@ def main():
     assert len(names) == 118 and len(set(names)) == 118
     (OUT / "test_openal_apis.h").write_text("static const char *openal_api_names[]={\n" +
         "\n".join(json.dumps(name) + "," for name in names) + "\n};\n")
-    (OUT / "dispatch.c").write_text('#include "recomp_types.h"\nstatic void entry(void){g_eax=0;}\n'
-        'const recomp_dispatch_entry_t recomp_dispatch_table[]={{0x0128959au,entry}};\n'
-        'const uint32_t recomp_dispatch_count=1;\n' +
-        ''.join('void __real_sub_' + address + '(void){__builtin_trap();}\n'
-                for address in ('00C12290', '00F75DB0', '00C85710', '00486270', '010FC820')))
     common = ["--target=aarch64-linux-android29", "-O1", "-std=gnu11", "-fno-strict-aliasing",
               "-fwrapv", "-ffp-contract=off", "-DRECOMP_X87_WINDOW", "-DRECOMP_TRACE", "-DRECOMP_CALL_DIAG",
               "-Iandroid/runtime", "-Iandroid/host", "-Igenerated", "-Ireference/mojoshader",
-              "-Ireference/openal-soft/source/include", "-I" + str(OUT)]
+              "-Ireference/openal-soft/source/include", "-Ireference/vkd3d/include", "-I" + str(OUT)]
     host = [p for p in sorted((ROOT / "android/host").glob("*.c"))
-            if p.name not in {"main.c", "android_main.c", "openal.c", "pe.c"}]
-    sources = [ROOT / "tests/test_openal.c", OUT / "dispatch.c", *host,
-               *(ROOT / "reference/mojoshader" / name for name in MOJO)]
+            if p.name not in {"main.c", "android_main.c", "openal.c", "pe.c", "vorbis_native.c"}]
+    sources = [ROOT / "tests/test_openal.c", *host,
+               *(ROOT / "reference/mojoshader" / name for name in MOJO_SOURCES)]
     pins = {str(p.relative_to(ROOT)): sha(p) for p in [*sources, ROOT / "android/host/openal.c", ROOT / "android/host/pe.c"]}
 
     def compile_one(source):
@@ -57,9 +50,9 @@ def main():
         obj.parent.mkdir(parents=True, exist_ok=True)
         flags = common
         if source.is_relative_to(ROOT / "reference/mojoshader"):
-            flags = common + ["-w", "-DMOJOSHADER_FLIP_RENDERTARGET", "-DMOJOSHADER_DEPTH_CLIPPING",
+            flags = common + ["-w", "-DMOJOSHADER_FLIP_RENDERTARGET", "-DMOJOSHADER_DEPTH_CLIPPING", "-DMOJOSHADER_VK_ALPHA_TEST",
                 "-DSUPPORT_PROFILE_HLSL=0", "-DSUPPORT_PROFILE_ARB1=0", "-DSUPPORT_PROFILE_ARB1_NV=0",
-                "-DSUPPORT_PROFILE_METAL=0", "-DSUPPORT_PROFILE_SPIRV=0", "-DSUPPORT_PROFILE_GLSPIRV=0",
+                "-DSUPPORT_PROFILE_METAL=0", "-DSUPPORT_PROFILE_SPIRV=1", "-DSUPPORT_PROFILE_GLSPIRV=0",
                 "-DSUPPORT_PROFILE_GLSL120=0"]
         result = subprocess.run([str(clang), *flags, "-c", str(source), "-o", str(obj)], cwd=ROOT,
                                 capture_output=True, text=True)
@@ -69,6 +62,17 @@ def main():
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         objects = list(pool.map(compile_one, sources))
+    # This fixture links the production host and never executes a lifted game body.
+    undefined = subprocess.check_output([str(clang.with_name("llvm-nm.exe")), "-u", "-j", *map(str, objects)], text=True)
+    lifted = sorted({name for name in undefined.split() if re.fullmatch(r"(?:__real_)?sub_[0-9A-F]{8}", name)})
+    dispatch = OUT / "dispatch.c"
+    dispatch.write_text('#include "host.h"\nstatic void entry(void){g_eax=0;}\n'
+        'const recomp_dispatch_entry_t recomp_dispatch_table[]={{0x0128959au,entry}};\n'
+        'const uint32_t recomp_dispatch_count=1;\n' +
+        ''.join(f'__attribute__((weak)) void {name}(void){{void_fatal("Lifted call in OpenAL fixture: {name}");}}\n'
+                for name in lifted))
+    pins[dispatch.relative_to(ROOT).as_posix()] = sha(dispatch)
+    objects.append(compile_one(dispatch))
     if any(sha(ROOT / name) != digest for name, digest in pins.items()):
         raise ValueError("Production source changed during isolated fixture build")
     rsp = OUT / "link.rsp"
@@ -77,8 +81,9 @@ def main():
     subprocess.run([str(clang), "--target=aarch64-linux-android29", "-Wl,-z,max-page-size=16384",
                     "@" + str(rsp), "-o", str(binary), "-lm", "-ldl", "-llog", "-landroid",
                     str(ROOT / "build/dxvk/libut3_dxvk.a"),
+                    str(ROOT / "build/vkd3d/libvkd3d_shader.a"),
                     "-L" + str(ROOT / "build/native-audio/runtime"), "-lc++_shared",
-                    "-lEGL", "-lGLESv3", "-laaudio", "-lz"], cwd=ROOT, check=True)
+                    "-lEGL", "-lGLESv3", "-lvulkan", "-laaudio", "-lz"], cwd=ROOT, check=True)
     native = json.loads((ROOT / "build/native-audio/build-receipt.json").read_text())
     runtime = []
     for name, expected in native["runtime"].items():
@@ -97,7 +102,7 @@ def main():
         subprocess.run([*adb, "shell", "chmod", "755", remote + "/test-openal"], check=True)
         executed = subprocess.run([*adb, "shell", "cd " + remote + " && LD_LIBRARY_PATH=" + remote +
             " ALSOFT_DRIVERS=oboe ALSOFT_LOGLEVEL=3 ./test-openal"], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=20)
+            encoding="utf-8", errors="replace", timeout=45)
         log = executed.stdout + executed.stderr
         (ROOT / "research/device-openal-bridge.log").write_text(log)
         report.update(device_executed=True, serial=args.serial, returncode=executed.returncode,

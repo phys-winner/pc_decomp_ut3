@@ -48,25 +48,27 @@ static void *owner_session(void *target)
 }
 int main(void)
 {
-    setvbuf(stdout,NULL,_IONBF,0);alarm(10);assert(adpf_target_ns==16666666);
+    setvbuf(stdout,NULL,_IONBF,0);alarm(10);assert(adpf_target_ns==12500000);
     const int invalid[]={0,-1,1001,INT_MIN,INT_MAX};
-    for(unsigned i=0;i<sizeof invalid/sizeof *invalid;++i){ut3_adpf_set_target(invalid[i]);assert(adpf_target_ns==16666666);}
+    for(unsigned i=0;i<sizeof invalid/sizeof *invalid;++i){ut3_adpf_set_target(invalid[i]);assert(adpf_target_ns==12500000);}
+    /* Direct starts without the launcher leave ADPF off: enable it for this API test. */
+    setenv("PORT_OPTION_ADPF","1",1);
     pthread_once(&adpf_once,adpf_load);
     if(!adpf_api.ready){fprintf(stderr,"UNAVAILABLE real ADPF manager pid=%d uid=%d\n",getpid(),getuid());return 2;}
     real_create=adpf_api.create;real_report=adpf_api.report;
     adpf_api.create=capture_create;adpf_api.report=capture_report;
-    int64_t targets[]={16666666,22222222,8333333};const int fps[]={60,45,120};unsigned accepted=0;
+    int64_t targets[]={12500000,16666666,6250000};const int fps[]={60,45,120};unsigned accepted=0;
     for(unsigned i=0;i<3;++i) {
         if(i)ut3_adpf_set_target(fps[i]);
         assert(adpf_target_ns==targets[i]);
         pthread_t thread;assert(!pthread_create(&thread,NULL,owner_session,&targets[i]));
         void *result;assert(!pthread_join(thread,&result));accepted+=(unsigned)(uintptr_t)result;
     }
-    ut3_adpf_set_target(0);assert(adpf_target_ns==8333333);
+    ut3_adpf_set_target(0);assert(adpf_target_ns==6250000);
     assert(creates==3&&reports==accepted);
     if(accepted!=3) {
         fprintf(stderr,"UNAVAILABLE framework accepted %u/3 sessions; all 3 real native target arguments verified\n",accepted);return 2;
     }
-    puts("PASS real Android ADPF targets: default60=16666666ns,45=22222222ns,120=8333333ns; invalid unchanged, 3 native owner sessions/reports, epoch cancellation, errno and close");
+    puts("PASS real Android ADPF targets: default60=12500000ns,45=16666666ns,120=6250000ns; invalid unchanged, 3 native owner sessions/reports, epoch cancellation, errno and close");
     return 0;
 }

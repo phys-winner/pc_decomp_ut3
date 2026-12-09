@@ -2,9 +2,11 @@
  * No guest state, native CPU policy, thread affinity or pacing is changed. */
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <errno.h>
 #include <time.h>
 #include <string.h>
+#include <stdio.h>
 #ifdef UT3_ADPF_TEST
 #include "test_platform.h"
 #else
@@ -16,6 +18,8 @@
 #endif
 
 extern void void_log(const char *, ...);
+extern const char *void_data_dir(void) __attribute__((weak));
+extern int d3d_rt_render_tid(void) __attribute__((weak));
 extern void void_ui_hud_frame_begin(void) __attribute__((weak));
 extern void void_ui_camera_frame_begin(void) __attribute__((weak));
 typedef struct APerformanceHintManager APerformanceHintManager;
@@ -32,19 +36,22 @@ static struct {
 } adpf_api;
 static pthread_once_t adpf_once = PTHREAD_ONCE_INIT;
 static pthread_key_t adpf_key;
+static int adpf_render_thread;
 /* Low bit blocks work; upper bits cancel intervals across every lifecycle event.
  * Start blocked until Android publishes the first ready lifecycle snapshot. */
 static _Atomic uint64_t adpf_epoch = 1;
-static int64_t adpf_target_ns = INT64_C(16666666);
+/* CPU producer budget: 75 percent of the frame period (not a frame limiter). */
+static int64_t adpf_target_ns = INT64_C(12500000);
 
 /* Set before starting the game thread and creating its hint session. */
 void ut3_adpf_set_target(int fps)
 {
-    if (fps >= 1 && fps <= 1000) adpf_target_ns = INT64_C(1000000000) / fps;
+    if (fps >= 1 && fps <= 1000) adpf_target_ns = INT64_C(750000000) / fps;
 }
 typedef struct {
     APerformanceHintSession *session;
     int32_t tid;
+    int32_t render_tid;
     int failed, armed;
     uint64_t epoch;
     int64_t start;
@@ -60,6 +67,31 @@ static void adpf_destroy(void *opaque)
 
 static void adpf_load(void)
 {
+    char path[1100];
+    const char *renderer = getenv("UT3_RENDERER");
+    int from_file = 0;
+    /* android_main normalizes the selected backend before starting the game thread. */
+    adpf_render_thread = renderer && !strcmp(renderer, "vulkan");
+    const char *data = void_data_dir ? void_data_dir() : NULL;
+    if (data) {
+        snprintf(path, sizeof path, "%s/adpf-render-thread", data);
+        FILE *file = fopen(path, "rb");
+        if (file) {
+            int value = fgetc(file);
+            from_file = 1;
+            adpf_render_thread = value == '1' || value == EOF;
+            fclose(file);
+        }
+    }
+    void_log("[adpf] adpf-render-thread=%d (%s)", adpf_render_thread, from_file ? "file" : "auto");
+    /* The launcher's switch (PORT_OPTION_ADPF from port.json, default 1):
+     * on only when it says 1 or true; unset (a start without the launcher) is off. Read once
+     * per process before any API lookup. */
+    const char *option = getenv("PORT_OPTION_ADPF");
+    if (!option || (strcmp(option, "1") && strcmp(option, "true"))) {
+        void_log("[adpf] off (launcher option %s)", option ? option : "unset");
+        return;
+    }
     /* Keep the system DSO loaded while TLS destructors may still use its API. */
     void *library = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
     if (!library) { void_log("[adpf] unavailable: libandroid.so"); return; }
@@ -109,10 +141,13 @@ void ut3_adpf_work_begin(void)
     if ((epoch & 1u) || thread->failed) goto done;
     pthread_once(&adpf_once, adpf_load);
     if (!adpf_api.ready) goto done;
+    int32_t render_tid = adpf_render_thread && d3d_rt_render_tid ? d3d_rt_render_tid() : 0;
+    if (render_tid <= 0 || render_tid == (int32_t)syscall(SYS_gettid)) render_tid = 0;
     if (!thread->session) {
         thread->tid = (int32_t)syscall(SYS_gettid);
         if (thread->tid <= 0) { thread->failed = 1; goto done; }
-        thread->session = adpf_api.create(adpf_api.instance, &thread->tid, 1, adpf_target_ns);
+        int32_t tids[2] = {thread->tid, render_tid};
+        thread->session = adpf_api.create(adpf_api.instance, tids, render_tid ? 2 : 1, adpf_target_ns);
         if (!thread->session) {
             thread->failed = 1;
             void_log("[adpf] session unavailable for tid %d", thread->tid);
@@ -124,7 +159,22 @@ void ut3_adpf_work_begin(void)
             void_log("[adpf] TLS registration failed %d", error); goto done;
         }
         void_log("[adpf] session tid %d target %lld ns", thread->tid, (long long)adpf_target_ns);
+        thread->render_tid = render_tid;
+        void_log("[adpf] session tids %d: %d %d", render_tid ? 2 : 1, thread->tid, render_tid);
         /* The one-time lookup/session setup is not a steady workload sample. */
+        goto done;
+    }
+    if (render_tid && !thread->render_tid) {
+        int32_t tids[2] = {thread->tid, render_tid};
+        APerformanceHintSession *upgraded = adpf_api.create(adpf_api.instance, tids, 2, adpf_target_ns);
+        /* Try once when the render TID becomes known. Preserve the working
+         * guest session on failure instead of retrying an API call each tick. */
+        thread->render_tid = render_tid;
+        if (upgraded) {
+            adpf_api.close(thread->session);
+            thread->session = upgraded;
+            void_log("[adpf] session tids 2: %d %d", thread->tid, render_tid);
+        } else void_log("[adpf] session upgrade unavailable for tids %d %d", thread->tid, render_tid);
         goto done;
     }
     thread->start = adpf_now();

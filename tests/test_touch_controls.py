@@ -54,6 +54,93 @@ public class PointerCheck {
             end += 1
         return source[begin:end]
 
+    def test_game_vibration_routes_and_stops_effects(self):
+        source = (ROOT / 'android/app/src/org/ut3/port/GameControls.java').read_text(encoding='utf-8')
+        rumble = source[source.index('    private static final long RUMBLE_POLL_MS'):source.index('    /** A gamepad button:')]
+        program = r'''
+class AudioAttributes {
+    static final int USAGE_GAME=14;
+    static class Builder { Builder setUsage(int u){assert u==USAGE_GAME;return this;} AudioAttributes build(){return new AudioAttributes();} }
+}
+class VibrationEffect {
+    int amplitude;
+    static VibrationEffect createOneShot(long duration,int amplitude){
+        assert duration>40&&amplitude>0&&amplitude<=255;
+        VibrationEffect effect=new VibrationEffect();effect.amplitude=amplitude;return effect;
+    }
+}
+class Vibrator {
+    int level;
+    boolean hasVibrator(){return true;}
+    void vibrate(VibrationEffect effect){level=effect.amplitude;}
+    void vibrate(VibrationEffect effect,AudioAttributes attributes){assert attributes!=null;vibrate(effect);}
+    void cancel(){level=0;}
+}
+class Build { static class VERSION { static int SDK_INT=30; } }
+class SystemClock { static long uptimeMillis(){return 0;} }
+class PortPreferences { boolean enabled=true; boolean getBoolean(String key,boolean fallback){assert key.equals("deviceVibration")&&fallback;return enabled;} }
+class InputDevice {
+    static final InputDevice first=new InputDevice(),second=new InputDevice();
+    final Vibrator motor=new Vibrator();final VibratorManager manager=new VibratorManager();
+    static InputDevice getDevice(int id){return id==1?first:second;}
+    Vibrator getVibrator(){return motor;} VibratorManager getVibratorManager(){return manager;}
+}
+class CombinedVibration {
+    final int[] levels=new int[2];
+    static ParallelCombination startParallel(){return new ParallelCombination();}
+    static class ParallelCombination {
+        final CombinedVibration result=new CombinedVibration();
+        void addVibrator(int id,VibrationEffect effect){result.levels[id]=effect.amplitude;}
+        CombinedVibration combine(){return result;}
+    }
+}
+class VibratorManager {
+    int[] levels=new int[2]; int[] getVibratorIds(){return new int[]{0,1};}
+    void vibrate(CombinedVibration effect){levels=effect.levels;}
+    void cancel(){levels=new int[2];}
+}
+class GameActivity { static boolean mutePad; static long nativeRumble(){return (mutePad?1L<<32:0)|0x8000FFFFL;} }
+class android { static class util { static class Log { static void w(String tag,String message){throw new AssertionError(message);} } } }
+public class RumbleCheck {
+    boolean focused=true,playing=true,padPresent=true;
+    final Vibrator vibrator=new Vibrator();
+    final PortPreferences prefs=new PortPreferences();
+    PortPreferences preferences(){return prefs;}
+    void postDelayed(Runnable task,long delay){}
+    void removeCallbacks(Runnable task){}
+''' + rumble + r'''
+    public static void main(String[] args){
+        RumbleCheck c=new RumbleCheck();c.selectPadDevice(1);c.updateRumble();
+        assert InputDevice.first.motor.level==255&&c.vibrator.level==255;
+        c.prefs.enabled=false;c.updateRumble();
+        assert InputDevice.first.motor.level==255&&c.vibrator.level==0;
+        c.prefs.enabled=true;c.updateRumble();GameActivity.mutePad=true;c.rumblePoll.run();
+        assert InputDevice.first.motor.level==0&&c.vibrator.level==255;
+        c.prefs.enabled=false;c.updateRumble();c.rumblePoll.run();
+        assert InputDevice.first.motor.level==0&&c.vibrator.level==0;
+        c.prefs.enabled=true;c.updateRumble();
+        GameActivity.mutePad=false;c.rumblePoll.run();
+        c.selectPadDevice(2);c.rumblePoll.run();
+        assert InputDevice.first.motor.level==0&&InputDevice.second.motor.level==255&&c.vibrator.level==255;
+        c.padPresent=false;c.rumblePoll.run();assert InputDevice.second.motor.level==0&&c.vibrator.level==0&&!c.rumblePolling;
+        c.padPresent=true;c.updateRumble();assert c.vibrator.level==255;
+        c.focused=false;c.rumblePoll.run();assert c.vibrator.level==0&&!c.rumblePolling;
+        c.focused=true;c.updateRumble();assert c.vibrator.level==255;
+        c.stopRumble();
+        Build.VERSION.SDK_INT=31;c.updateRumble();
+        assert InputDevice.second.manager.levels[0]==128&&InputDevice.second.manager.levels[1]==255;
+        c.playing=false;c.updateRumble();
+        assert InputDevice.second.manager.levels[0]==0&&InputDevice.second.manager.levels[1]==0;
+    }
+}
+'''
+        java = Path(os.environ.get('JAVA_HOME', 'C:/Portable/jdk-24.0.1')) / 'bin'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'RumbleCheck.java'
+            path.write_text(program, encoding='utf-8')
+            subprocess.run([java/'javac.exe', path], check=True)
+            subprocess.run([java/'java.exe', '-ea', '-cp', folder, 'RumbleCheck'], check=True)
+
     def test_pie_captions_fit_each_sector_without_squashing(self):
         java = Path(os.environ.get("JAVA_HOME", "C:/Portable/jdk-24.0.1")) / "bin"
         source = (ROOT / "android/app/src/org/ut3/port/GameControls.java").read_text(encoding="utf-8")
@@ -304,6 +391,8 @@ public class ActivityBackCheck extends ActivityBase {
     def test_external_device_detection(self):
         source = (ROOT / 'android/app/src/org/ut3/port/GameControls.java').read_text(encoding='utf-8')
         methods = '\n'.join(self._method(source, name) for name in ('static boolean gamepadAttached', 'static boolean externalInputAttached'))
+        activity = (ROOT / 'android/app/src/org/ut3/port/GameActivity.java').read_text(encoding='utf-8')
+        refresh = self._method(activity, 'private void refreshExternalInput(')
         program = r'''
 package org.ut3.port;
 class InputDevice {
@@ -319,6 +408,11 @@ class InputDevice {
 }
 public class DeviceCheck {
 ''' + methods + r'''
+    static class GameControls {
+        static boolean externalInputAttached(){return DeviceCheck.externalInputAttached();}
+    }
+    private boolean externalInput,inputPrompted;
+''' + refresh + r'''
     public static void main(String[] ignored){
         assert !externalInputAttached();
         InputDevice keyboard=new InputDevice(0x101,2,false),mouse=new InputDevice(0x2002,0,false);
@@ -334,6 +428,16 @@ public class DeviceCheck {
         InputDevice.devices=new InputDevice[]{new InputDevice(0x1000411,0,false).named("gf_input fingerprint")};assert !gamepadAttached();
         InputDevice.devices=new InputDevice[]{new InputDevice(0x1000411,0,false).named("uinput-gamesir")};assert externalInputAttached()&&gamepadAttached();
         InputDevice.devices=new InputDevice[]{new InputDevice(0x401,0,false).named(null)};assert gamepadAttached();
+        DeviceCheck prompt=new DeviceCheck();
+        prompt.inputPrompted=true;
+        prompt.refreshExternalInput();
+        assert prompt.externalInput&&!prompt.inputPrompted;
+        prompt.inputPrompted=true;
+        prompt.refreshExternalInput();
+        assert prompt.externalInput&&prompt.inputPrompted;
+        InputDevice.devices=new InputDevice[]{mouse};
+        prompt.refreshExternalInput();
+        assert !prompt.externalInput&&!prompt.inputPrompted;
         System.out.println("PASS production device detection: physical pad/joystick or alphabetic keyboard plus mouse; built-in buttons, keyboard-only, mouse-only, virtual devices and fingerprint sensors excluded, other uinput pads kept");
     }
 }

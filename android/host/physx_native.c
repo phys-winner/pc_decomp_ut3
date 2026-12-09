@@ -55,7 +55,7 @@ static __attribute__((noinline, cold)) int physx_native_mode_load(void)
     }
     mode = void_native_mode(mode);
     native_mode = mode;
-    void_log("[physx] native fluid collision kernels: %s", mode == 0 ? "off (lifted x87 code)" :
+    void_log("[physx] native collision and broadphase kernels: %s", mode == 0 ? "off (lifted code)" :
         mode == 2 ? "on, every result checked against the lifted code" : "on");
     return mode;
 }
@@ -66,6 +66,8 @@ static inline int physx_native_mode(void)
     const int mode = native_mode;
     return __builtin_expect(mode >= 0, 1) ? mode : physx_native_mode_load();
 }
+
+int void_physx_kernel_mode(void) { return physx_native_mode(); }
 #endif
 
 /* sub_1E23D3A0, __thiscall (collision distance at this+0x20), particle in shape space, plane count,
@@ -452,8 +454,53 @@ void __wrap_sub_1E213B70(void)
     g_esp = esp + 12u;                               /* ret 8 */
 }
 
+extern void __real_sub_1E21D930(void);
+
+/* Finite interval predicate used inside 1E224BB0. Keep the final x87 comparison
+ * and flags while performing the ordered tests without an x87 operand stack. */
+void __wrap_sub_1E21D930(void)
+{
+    if (physx_native_mode() != 1) { __real_sub_1E21D930(); return; }
+    const float upper = MEMF(g_ecx + 0x38), left = MEMF(g_esp + 4), right = MEMF(g_esp + 8);
+    const float bound = upper == 0.0f ? MEMF(g_ecx + 0x34) : upper;
+    if (!isfinite(upper) || !isfinite(left) || !isfinite(right) || !isfinite(bound)) {
+        __real_sub_1E21D930();
+        return;
+    }
+
+    int comparison = FPU_CMP(0.0f, bound);
+    unsigned mask = 0;
+    if (comparison >= 0) {
+        if (upper == 0.0f && left <= right) {
+            comparison = FPU_CMP(left, right);
+            mask = 0x41;
+        } else if (upper != 0.0f && left <= right && left >= bound) {
+            comparison = FPU_CMP(left, bound);
+            mask = 1;
+        }
+    } else {
+        comparison = FPU_CMP(-right, left);
+        if (comparison < 0) {
+            if (upper != 0.0f) comparison = FPU_CMP(left, bound);
+            if (comparison < 0) mask = 5;
+        }
+    }
+
+    void_fpu_cmp = comparison;
+    g_eax = mask != 0;
+    g_flag_k = mask ? FK_NARROW(FK_TEST, 24) : FK_TEST;
+    g_flag_a = mask ? (comparison < 0 ? 1u : comparison == 0 ? 0x40u : 0u) << 24 : 0;
+    g_flag_b = mask << 24;
+    g_flag_cf = 0;
+    g_esp += 12;
+}
+
+extern void void_guest_hot_init(void);
+
 void void_physx_native_init(void)
 {
+    void_guest_hot_init();
+    void_dispatch_add(0x1E21D930u, __wrap_sub_1E21D930);
     void_dispatch_add(0x1E23D3A0u, __wrap_sub_1E23D3A0);
     void_dispatch_add(0x1E23A700u, __wrap_sub_1E23A700);
     void_dispatch_add(0x1E23D300u, __wrap_sub_1E23D300);

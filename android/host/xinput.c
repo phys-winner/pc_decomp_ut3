@@ -1,5 +1,5 @@
 /* Touch movement and a physical gamepad (input.c) enter the original XInput
- * consumer in slot zero; its rumble goes back to the gamepad. */
+ * consumer in slot zero, which also produces the game's vibration effects. */
 #include "host.h"
 
 extern int void_input_touch_pad(uint32_t index, uint8_t out[16]);
@@ -29,8 +29,7 @@ WINAPI_ORDINAL("xinput1_3.dll", XInputSetState, 3, 2)
     if (ARG(0) > 3 || !ARG(1)) return 160;
     if (!void_input_pad_connected(ARG(0))) return xinput_disconnected();
     if (!void_vm_readable(ARG(1), 4)) return 998;
-    /* XINPUT_VIBRATION: wLeftMotorSpeed, wRightMotorSpeed. The Android side
-     * drives the physical gamepad's motors with them, never the phone's. */
+    /* XINPUT_VIBRATION: wLeftMotorSpeed, wRightMotorSpeed. */
     void_input_pad_rumble(ARG(0), MEM16(ARG(1)), MEM16(ARG(1) + 2));
     void_set_last_error(0);
     return 0;

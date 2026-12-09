@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include "d3d9_internal.h"
 #include "d3d9_thread.inc"
+#include "rhi_constants.inc"
 #include <errno.h>
 #include <math.h>
 #include <sys/stat.h>
@@ -180,8 +181,7 @@ COM_METHOD(ct, GetConstantElement, 3)
     return 0;
 }
 
-/* Constants reach the GL programs through the render thread's copy of the
- * state (d3d9_thread.c), which counts their generation as they arrive. */
+/* D3DX writes must publish through the same canonical store as COM setters. */
 
 /* Write float4 registers of the table's stage. */
 static void write_f(ctable_t *t, uint32_t reg, const float *v, uint32_t count)
@@ -189,70 +189,71 @@ static void write_f(ctable_t *t, uint32_t reg, const float *v, uint32_t count)
     d3d_device *d = g_d3d_device;
     if (!d) return;
     uint32_t limit = t->pixel ? 224 : 256;
-    for (uint32_t i = 0; i < count && reg + i < limit; ++i) {
-        float *to = t->pixel ? d->st.ps_f[reg + i] : d->st.vs_f[reg + i];
-        memcpy(to, v + 4 * i, 16);
-        d3d_rt_dirty(d, to, 16);
-    }
+    if (reg < limit) d3d_set_constants(d, t->pixel ? 3 : 0, reg,
+        count < limit - reg ? count : limit - reg, v);
 }
 
 static void write_i(ctable_t *t, uint32_t reg, const int32_t *v, uint32_t count)
 {
     d3d_device *d = g_d3d_device;
     if (!d) return;
-    for (uint32_t i = 0; i < count && reg + i < 16; ++i) {
-        int32_t *to = t->pixel ? d->st.ps_i[reg + i] : d->st.vs_i[reg + i];
-        memcpy(to, v + 4 * i, 16);
-        d3d_rt_dirty(d, to, 16);
-    }
+    if (reg < 16) d3d_set_constants(d, t->pixel ? 4 : 1, reg,
+        count < 16 - reg ? count : 16 - reg, v);
 }
 
 static void write_b(ctable_t *t, uint32_t reg, const int32_t *v, uint32_t count)
 {
     d3d_device *d = g_d3d_device;
     if (!d) return;
-    for (uint32_t i = 0; i < count && reg + i < 16; ++i) {
-        int32_t *to = &(t->pixel ? d->st.ps_b : d->st.vs_b)[reg + i];
-        *to = v[i] != 0;
-        d3d_rt_dirty(d, to, 4);
-    }
+    if (reg >= 16) return;
+    if (count > 16 - reg) count = 16 - reg;
+    int32_t values[16];
+    for (uint32_t i = 0; i < count; ++i) values[i] = v[i] != 0;
+    d3d_set_constants(d, t->pixel ? 5 : 2, reg, count, values);
 }
 
-/* Set a constant from `n` floats laid out as D3DX does (row-major elements). */
-static uint32_t set_floats(ctable_t *t, int i, const float *data, uint32_t n, int transpose)
+/* Pack row-major elements. Integer inputs stay int32 when targeting INT4. */
+static uint32_t set_values(ctable_t *t, int i, const void *data, uint32_t n, int transpose, int ints)
 {
     uint32_t info = ct_info(t, i), type = ct_type(t, i);
     uint32_t set = MEM16(info + 4), reg = MEM16(info + 6), regs = MEM16(info + 8);
     uint32_t cls = MEM16(type), rows = MEM16(type + 4), cols = MEM16(type + 6);
     uint32_t elements = MEM16(type + 8) ? MEM16(type + 8) : 1;
-    float buf[4 * 256];
-    memset(buf, 0, sizeof buf);
+    union { float f[4 * 256]; int32_t i[4 * 256]; } buf;
+    memset(&buf, 0, sizeof buf);
     uint32_t per = rows * cols;
     if (regs > 256) regs = 256;
     for (uint32_t e = 0; e < elements; ++e) {
-        const float *m = data + e * per;
         if (e * per >= n) break;
         uint32_t regs_per = elements ? regs / elements : regs;
         for (uint32_t r = 0; r < regs_per; ++r) {
-            float *out = buf + 4 * (e * regs_per + r);
             for (uint32_t c = 0; c < 4; ++c) {
-                float v = 0.0f;
+                uint32_t source = UINT32_MAX, dest = 4 * (e * regs_per + r) + c;
                 if (cls == 3) {             /* MATRIX_COLUMNS: register r is column r */
-                    if (r < cols && c < rows) v = transpose ? m[r * rows + c] : m[c * cols + r];
+                    if (r < cols && c < rows) source = transpose ? r * rows + c : c * cols + r;
                 } else if (cls == 2) {      /* MATRIX_ROWS */
-                    if (r < rows && c < cols) v = transpose ? m[c * rows + r] : m[r * cols + c];
+                    if (r < rows && c < cols) source = transpose ? c * rows + r : r * cols + c;
                 } else {                    /* SCALAR / VECTOR */
-                    if (r == 0 && c < cols) v = m[c];
+                    if (r == 0 && c < cols) source = c;
                 }
-                out[c] = v;
+                if (source == UINT32_MAX) continue;
+                source += e * per;
+                if (ints && set == 1) buf.i[dest] = ((const int32_t *)data)[source];
+                else buf.f[dest] = ints ? (float)((const int32_t *)data)[source] : ((const float *)data)[source];
             }
         }
     }
-    if (set == 2) write_f(t, reg, buf, regs);
-    else if (set == 1) { int32_t iv[4 * 16]; for (uint32_t k = 0; k < 4 * regs && k < 64; ++k) iv[k] = (int32_t)buf[k]; write_i(t, reg, iv, regs); }
-    else if (set == 0) { int32_t bv[16]; for (uint32_t k = 0; k < regs && k < 16; ++k) bv[k] = buf[4 * k] != 0.0f; write_b(t, reg, bv, regs); }
+    if (set == 2) write_f(t, reg, buf.f, regs);
+    else if (set == 1) {
+        if (!ints) for (uint32_t k = 0; k < 4 * regs && k < 64; ++k) buf.i[k] = (int32_t)buf.f[k];
+        write_i(t, reg, buf.i, regs);
+    }
+    else if (set == 0) { int32_t bv[16]; for (uint32_t k = 0; k < regs && k < 16; ++k) bv[k] = buf.f[4 * k] != 0.0f; write_b(t, reg, bv, regs); }
     return D3D_OK;
 }
+
+static uint32_t set_floats(ctable_t *t, int i, const float *data, uint32_t n, int transpose)
+{ return set_values(t, i, data, n, transpose, 0); }
 
 COM_METHOD(ct, SetDefaults, 2)
 {
@@ -290,6 +291,8 @@ static uint32_t set_array(ctable_t *t, uint32_t handle, uint32_t data, uint32_t 
 {
     int i = ct_handle_index(t, handle);
     if (i < 0) return D3DERR_INVALIDCALL;
+    if (ints && MEM16(ct_info(t, i) + 4) == 1)
+        return set_values(t, i, GPTR(data), count < 1024 ? count : 1024, 0, 1);
     float tmp[1024];
     if (count > 1024) count = 1024;
     for (uint32_t k = 0; k < count; ++k) {
@@ -300,7 +303,7 @@ static uint32_t set_array(ctable_t *t, uint32_t handle, uint32_t data, uint32_t 
 }
 
 COM_METHOD(ct, SetBoolArray, 5) { return set_array(CT, ARG(2), ARG(3), ARG(4), 1); }
-COM_METHOD(ct, SetInt, 4) { ctable_t *t = CT; int i = ct_handle_index(t, ARG(2)); if (i < 0) return D3DERR_INVALIDCALL; float f = (float)(int32_t)ARG(3); return set_floats(t, i, &f, 1, 0); }
+COM_METHOD(ct, SetInt, 4) { ctable_t *t = CT; int i = ct_handle_index(t, ARG(2)); if (i < 0) return D3DERR_INVALIDCALL; int32_t v = (int32_t)ARG(3); return set_values(t, i, &v, 1, 0, 1); }
 COM_METHOD(ct, SetIntArray, 5) { return set_array(CT, ARG(2), ARG(3), ARG(4), 1); }
 COM_METHOD(ct, SetFloat, 4) { ctable_t *t = CT; int i = ct_handle_index(t, ARG(2)); if (i < 0) return D3DERR_INVALIDCALL; uint32_t u = ARG(3); float f; memcpy(&f, &u, 4); return set_floats(t, i, &f, 1, 0); }
 COM_METHOD(ct, SetFloatArray, 5) { return set_array(CT, ARG(2), ARG(3), ARG(4), 0); }

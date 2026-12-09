@@ -41,8 +41,10 @@ int main(int argc, char **argv)
     for (int i = 0; i < vertex[0]->parse->uniform_count; ++i) if (vertex[0]->parse->uniforms[i].constant) ++arrays;
     assert(arrays > 0);
     d3d_device device = {0}; device.st.viewport[2] = device.st.viewport[3] = 16;
+    device.constants = rhi_context_constants(&device, &device.st.constants);
     float *constants = &device.st.vs_f[0][0];
     for (int i = 0; i < 256 * 4; ++i) constants[i] = -73;
+    rhi_constants_invalidate(device.constants);
     GLuint vao, vb, texture, fb; glGenVertexArrays(1, &vao); glBindVertexArray(vao);
     glGenBuffers(1, &vb); glBindBuffer(GL_ARRAY_BUFFER, vb);
     const float positions[] = {-1,-1,0,1, 3,-1,0,1, -1,3,0,1};
@@ -67,7 +69,8 @@ int main(int argc, char **argv)
         glEnableVertexAttribArray((GLuint)position); glVertexAttribPointer((GLuint)position,4,GL_FLOAT,GL_FALSE,16,0);
         glDisableVertexAttribArray((GLuint)terrain);
         for (int level = 0; level < 5; ++level) for (unsigned d = 0; d < sizeof distances/sizeof distances[0]; ++d) {
-            device.st.vs_f[20][0] = distances[d]; ++d3d_constant_generation;
+            float value[4]; memcpy(value, device.st.vs_f[20], sizeof value); value[0] = distances[d];
+            rhi_constants_write(device.constants, 0, 20, 1, value, 1);
             d3d_shader_upload(&device,0,0,8,0,0);
             glVertexAttrib4f((GLuint)terrain,(float)level,.2f,.8f,0);
             glDrawArrays(GL_TRIANGLES,0,3);
@@ -86,7 +89,7 @@ int main(int argc, char **argv)
     if (argc == 5) {
         d3d_shader *original = load(argv[3], 0, 0), *flat = load(argv[4], 1, 0);
         program_t *p = link_program(original, flat, 0, 0, 0, 0, 9); assert(p); current_program = p;
-        ++d3d_constant_generation; d3d_shader_upload(&device,0,0,8,0,0);
+        rhi_constants_invalidate(device.constants); d3d_shader_upload(&device,0,0,8,0,0);
         unsigned literals = 0;
         for (int i = 0; i < original->parse->uniform_count; ++i) {
             const MOJOSHADER_uniform *u = original->parse->uniforms + i;

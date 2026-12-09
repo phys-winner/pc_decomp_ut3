@@ -1,12 +1,13 @@
 /* Pending status/guest output contract and actual visible/hidden GLES queries. */
 #include "../android/host/d3d9_internal.h"
+#include "../android/host/d3d9_thread.inc"
 #include <EGL/egl.h>
 #include <assert.h>
 #include <errno.h>
 #include <sys/mman.h>
 #include <time.h>
 
-static int mock, ready, visible, interrupt_once;
+static int mock, ready, visible;
 static unsigned sleeps, enters, leaves, flushes;
 static void query_flush(void) { ++flushes; glFlush(); }
 static void query_value(GLuint name, GLenum param, GLuint *value)
@@ -15,17 +16,15 @@ static void query_value(GLuint name, GLenum param, GLuint *value)
     assert(name && (param==GL_QUERY_RESULT_AVAILABLE || (param==GL_QUERY_RESULT && ready)));
     *value=param==GL_QUERY_RESULT_AVAILABLE ? ready : visible;
 }
-static int wait_slice(const struct timespec *delay, struct timespec *remaining)
+static void query_wait_slice(_Atomic uint32_t *answer, uint32_t serial)
 {
-    if (!mock) return nanosleep(delay, remaining);
-    assert(delay->tv_sec==0 && delay->tv_nsec>0 && delay->tv_nsec<=50000);
+    if (!mock) { d3d_rt_query_wait(answer, serial); return; }
+    assert(answer && serial);
     ++sleeps;
-    if(interrupt_once){interrupt_once=0;remaining->tv_sec=0;remaining->tv_nsec=10000;errno=EINTR;return -1;}
-    return 0;
 }
 #define glGetQueryObjectuiv query_value
 #define glFlush query_flush
-#define nanosleep wait_slice
+#define d3d_rt_query_wait query_wait_slice
 #include "../android/host/d3d9_resource.c"
 
 uint32_t g_eax,g_ecx,g_edx,g_esp;
@@ -33,7 +32,7 @@ static d3d_query_rt test_query_rt;
 #define test_query (test_query_rt.q)
 void *void_com_host(uint32_t guest){assert(guest==0x80);return &test_query;}
 /* An end as Issue records it: the game's serial and state, the render thread's view of it. */
-static void ended(void){++test_query_rt.serial;test_query_rt.game_state=2;test_query_rt.rt_serial=test_query_rt.serial;test_query.gl=1;test_query.ended=QUERY_PENDING;watch_push(&test_query);}
+static void ended(void){++test_query_rt.serial;test_query_rt.game_state=2;test_query_rt.rt_serial=test_query_rt.serial;test_query_rt.vk_samples=test_query.dev->st.viewport[2]*test_query.dev->st.viewport[3];test_query.gl=1;test_query.ended=QUERY_PENDING;watch_push(&test_query);}
 void void_blocking_begin(void){++enters;}
 void void_blocking_end(void){++leaves;}
 void void_log(const char *format,...){(void)format;}
@@ -65,21 +64,31 @@ int main(void)
     d3d_device device={0};device.st.viewport[2]=device.st.viewport[3]=32;
     test_query.dev=&device;test_query.type=9;ended();
     mock=1;query_names[0]=1;MEM32(0x200)=0xa5a55a5a;
-    for(unsigned i=0;i<8;++i)assert(get_data(1)==S_FALSE_D3D&&!sleeps&&MEM32(0x200)==0xa5a55a5a);
+    query_class.vtable=0x100;query_get_data_entry=0x150;
+    uint32_t direct=0;
+    assert(!d3d_rhi_query_get_data(0x80,0x104,0x150,0x200,4,&direct));
+    assert(!d3d_rhi_query_get_data(0x80,0x100,0x154,0x200,4,&direct));
+    assert(!d3d_rhi_query_get_data(0x80,0x100,0x150,0x200,4,&direct));
+    test_query.com.cls=&query_class;
+    assert(d3d_rhi_query_get_data(0x80,0x100,0x150,0x200,4,&direct));
+    assert(direct==S_FALSE_D3D&&MEM32(0x200)==0xa5a55a5a);
+    for(unsigned i=0;i<7;++i)assert(get_data(1)==S_FALSE_D3D&&!sleeps&&MEM32(0x200)==0xa5a55a5a);
     assert(flushes==1);
-    interrupt_once=1;assert(get_data(1)==S_FALSE_D3D&&sleeps==2&&enters==1&&leaves==1&&MEM32(0x200)==0xa5a55a5a);
-    assert(get_data(0)==S_FALSE_D3D&&sleeps==2);
-    for(unsigned i=0;i<8;++i)assert(get_data(1)==S_FALSE_D3D&&sleeps==2);
-    ready=1;visible=0;assert(get_data(1)==D3D_OK&&MEM32(0x200)==0&&query_pending_spins==0);
+    assert(get_data(1)==S_FALSE_D3D&&sleeps==1&&enters==1&&leaves==1&&MEM32(0x200)==0xa5a55a5a);
+    assert(get_data(0)==S_FALSE_D3D&&sleeps==1);
+    for(unsigned i=0;i<8;++i)assert(get_data(1)==S_FALSE_D3D&&sleeps==1);
+    ready=1;visible=0;
+    assert(d3d_rhi_query_get_data(0x80,0x100,0x150,0x200,4,&direct));
+    assert(direct==D3D_OK&&MEM32(0x200)==0&&query_pending_spins==0);
     assert(flushes==1);
     ended();visible=1;
     assert(get_data(1)==D3D_OK&&MEM32(0x200)==1024&&query_pending_spins==0);
-    assert(flushes==2);
+    assert(flushes==1);
     ended();ready=0;
-    assert(get_data(0)==S_FALSE_D3D&&flushes==2);
-    assert(get_data(1)==S_FALSE_D3D&&flushes==3);
-    ready=1;assert(get_data(1)==D3D_OK&&flushes==3);
-    assert(sleeps==2&&enters==leaves);
+    assert(get_data(0)==S_FALSE_D3D&&flushes==1);
+    assert(get_data(1)==S_FALSE_D3D&&flushes==2);
+    ready=1;assert(get_data(1)==D3D_OK&&flushes==2);
+    assert(sleeps==1&&enters==leaves);
     mock=0;query_free_count=0;
     GLuint vs=shader(GL_VERTEX_SHADER,"#version 300 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0.,1.);}");
     GLuint fs=shader(GL_FRAGMENT_SHADER,"#version 300 es\nprecision mediump float;out vec4 c;void main(){c=vec4(1.);}");
@@ -118,6 +127,6 @@ int main(void)
     }
     printf("PASS query pool: %u outstanding queries, three randomized visible/hidden passes, all slots reused\n",limit);
     glDeleteQueries((GLsizei)query_count,query_names);free(queries);
-    puts("PASS GLES query polling: one flush per issued end, non-FLUSH to FLUSH promotion, eight fast probes, bounded 50us wait/EINTR, balanced VM ownership, S_FALSE leaves output untouched, actual GPU visible/hidden results preserved");
+    puts("PASS GLES query polling: at most one flush per pending end, non-FLUSH to FLUSH promotion, eight fast probes, publication wait, balanced VM ownership, S_FALSE leaves output untouched, actual GPU visible/hidden results preserved");
     return 0;
 }

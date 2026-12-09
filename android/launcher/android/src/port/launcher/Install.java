@@ -1,6 +1,7 @@
 package port.launcher;
 
 import android.content.Context;
+import android.media.MediaScannerConnection;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -69,6 +70,7 @@ final class Install {
             File found = folder != null ? child(folder, path) : null;
             boolean ok = found != null && (path.endsWith("/") ? found.isDirectory() : found.isFile() && found.canRead());
             if (!ok) result.add(path);
+            else if (!path.endsWith("/") && found.length() == 0) result.add(path + " (0 B)");
         }
         return result;
     }
@@ -77,22 +79,146 @@ final class Install {
         return folder != null && folder.isDirectory() && missing(part, folder).isEmpty();
     }
 
+    /** Only empty, missing content directories; existing content is never replaced. */
+    static void createUserFolders(File root, java.util.Collection<String> paths) {
+        for (String path : paths) try {
+            String clean = relative(path);
+            if (clean == null || clean.isEmpty() || !clean.equals(path)) throw new IOException("Invalid user folder: " + path);
+            File boundary = root.getCanonicalFile(), target = boundary;
+            for (String name : path.split("/")) {
+                File existing = child(target, name);
+                target = existing != null ? existing : new File(target, name);
+                if (isLink(target) || !target.getCanonicalFile().toPath().startsWith(boundary.toPath()))
+                    throw new IOException("User folder leaves the game: " + path);
+            }
+            if (!target.isDirectory() && !target.mkdirs() && !target.isDirectory())
+                throw new IOException("Cannot create user folder: " + target);
+        } catch (IOException | SecurityException failure) {
+            Work.warn("cannot prepare user folder " + path, failure);
+        }
+    }
+
+    /** Called by the launcher's startup worker, after choices and storage access are available. */
+    static void ensureUserFolders(Context context, Spec spec) {
+        for (Spec.Distribution d : spec.distributions) for (Spec.Part p : d.parts) {
+            if (p.userFolders.isEmpty() || !mount(context, d, p).isEmpty() || ambiguous(context, spec, d, p)) continue;
+            File root = folder(context, spec, d, p);
+            if ((!Storage.own(context, root) && !Storage.allFiles(context)) || !present(p, root)) continue;
+            createUserFolders(root, p.userFolders.keySet());
+        }
+    }
+
     /* ------------------------------------------------ where parts live now */
 
-    static String key(Spec.Distribution d, Spec.Part p) { return "part." + d.id + "." + p.id; }
+    static String key(Spec.Distribution d, Spec.Part p) { return "part." + (p.folderGroup.isEmpty() ? d.id : p.folderGroup) + "." + p.id; }
+
+    /** Old per-edition choices are kept. A single legacy location is adopted by the shared root;
+     * conflicting locations require an explicit choice, without moving or deleting either copy. */
+    static List<File> legacyFolders(Context context, Spec spec, Spec.Part part) {
+        List<File> result = new ArrayList<>();
+        if (part.folderGroup.isEmpty()) return result;
+        for (Spec.Distribution d : spec.distributions) for (Spec.Part p : d.parts) if (part.folderGroup.equals(p.folderGroup)) {
+            String path = State.get(context, State.CHOICES, "part." + d.id + "." + p.id, "");
+            if (path.isEmpty()) continue;
+            File file = new File(path);
+            boolean duplicate = false;
+            for (File previous : result) try { duplicate |= previous.getCanonicalFile().equals(file.getCanonicalFile()); }
+                catch (IOException ignored) { duplicate |= previous.equals(file); }
+            if (!duplicate) result.add(file);
+        }
+        return result;
+    }
+
+    static boolean ambiguous(Context context, Spec spec, Spec.Distribution d, Spec.Part p) {
+        return !p.folderGroup.isEmpty() && State.get(context, State.CHOICES, key(d, p), "").isEmpty()
+            && legacyFolders(context, spec, p).size() > 1;
+    }
 
     /** The part's folder: the fixed one, else the player's choice, else the template's default. */
     static File folder(Context context, Spec spec, Spec.Distribution d, Spec.Part p) {
+        File fallback = p.fallbackFolder.isEmpty() ? null : spec.resolve(context, p.fallbackFolder);
         if (!p.fixed) {
             String chosen = State.get(context, State.CHOICES, key(d, p), "");
-            if (!chosen.isEmpty()) return new File(chosen);
+            if (!chosen.isEmpty()) {
+                File saved = new File(chosen);
+                if (fallback == null || !mount(context, d, p).isEmpty()) return saved;
+                File primary = spec.resolve(context, p.folder);
+                if (!saved.equals(fallback) && !saved.equals(primary)) {
+                    // A stored picker path may use /sdcard for /storage/emulated/0.
+                    try {
+                        File actual = saved.getCanonicalFile();
+                        if (!actual.equals(fallback.getCanonicalFile()) && !actual.equals(primary.getCanonicalFile())) return saved;
+                    } catch (IOException e) { return saved; }
+                }
+            }
+            List<File> old = legacyFolders(context, spec, p);
+            if (old.size() == 1) return old.get(0);
         }
-        return spec.resolve(context, p.folder);
+        File primary = spec.resolve(context, p.folder);
+        if (fallback != null && (!Storage.allFiles(context) || !present(p, primary))) return fallback;
+        return primary;
+    }
+
+    static File defaultImportTarget(Context context, Spec spec, Spec.Part part) {
+        boolean dualLayout = !part.fallbackFolder.isEmpty();
+        File target = spec.resolve(context, dualLayout && !Storage.allFiles(context) ? part.fallbackFolder : part.folder);
+        if (part.fixed || !target.exists() || present(part, target)) return target;
+        String[] contents = dualLayout ? target.list() : null;
+        if (contents != null && contents.length == 0) return target;
+        return target(target.getParentFile(), target.getName());
     }
 
     /** The archive a mounted part is played from (its content URI), "" when it is a folder. */
     static String mount(Context context, Spec.Distribution d, Spec.Part p) {
         return State.get(context, State.CHOICES, key(d, p) + ".mount", "");
+    }
+
+    static File archiveIndex(Context context, Spec.Distribution d, Spec.Part p) {
+        return new File(State.folder(context), "mount-" + d.id + "-" + p.id + ".zmi");
+    }
+
+    static android.os.ParcelFileDescriptor openArchive(Context context, String source) throws IOException {
+        android.os.ParcelFileDescriptor fd = source.startsWith("content:")
+            ? context.getContentResolver().openFileDescriptor(android.net.Uri.parse(source), "r")
+            : android.os.ParcelFileDescriptor.open(new File(source), android.os.ParcelFileDescriptor.MODE_READ_ONLY);
+        if (fd == null) throw new java.io.FileNotFoundException(source);
+        return fd;
+    }
+
+    static boolean archiveAvailable(Context context, Spec.Distribution d, Spec.Part p, String source) {
+        if (!archiveIndex(context, d, p).isFile()) return false;
+        try (android.os.ParcelFileDescriptor fd = openArchive(context, source)) {
+            return Storage.seekable(fd);
+        } catch (IOException | SecurityException e) {
+            android.util.Log.w("Launcher", "archive " + source + ": " + e);
+            return false;
+        }
+    }
+
+    static List<File> downloadArchives(File downloads, String prefix) {
+        if (prefix.isEmpty()) return java.util.Collections.emptyList();
+        String lowerPrefix = prefix.toLowerCase(Locale.ROOT);
+        File[] found = downloads.listFiles(file -> {
+            String name = file.getName().toLowerCase(Locale.ROOT);
+            return name.startsWith(lowerPrefix) && name.endsWith(".zip") && file.isFile() && file.canRead();
+        });
+        if (found == null) return java.util.Collections.emptyList();
+        java.util.Arrays.sort(found, java.util.Comparator.comparing(File::getName, String.CASE_INSENSITIVE_ORDER));
+        return java.util.Arrays.asList(found);
+    }
+
+    static File textureCacheRoot(Context context, Spec spec, Spec.Distribution d, File game) {
+        if (!spec.separateTextureCache) return game;
+        File source = game;
+        try { source = game.getCanonicalFile(); } catch (IOException ignored) { }
+        boolean removable = false;
+        try { removable = android.os.Environment.isExternalStorageRemovable(source); }
+        catch (IllegalArgumentException ignored) { }
+        // A single cache can exceed FAT32's file limit, and media folders can restrict writes.
+        if (!removable && game.canWrite()) return game;
+        String identity = d.id + "\n" + source.getAbsolutePath() + "\n" + mount(context, d, d.parts.get(0));
+        String key = java.util.UUID.nameUUIDFromBytes(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        return new File(context.getFilesDir(), "texture-caches/" + key);
     }
 
     static void choose(Context context, Spec.Distribution d, Spec.Part p, File folder) {
@@ -104,7 +230,12 @@ final class Install {
 
     static boolean ready(Context context, Spec spec, Spec.Distribution d) {
         for (Spec.Part p : d.parts) {
-            if (!mount(context, d, p).isEmpty() && new File(State.folder(context), "mount-" + d.id + "-" + p.id + ".zmi").isFile()) continue;
+            if (ambiguous(context, spec, d, p)) return false;
+            String source = mount(context, d, p);
+            if (!source.isEmpty()) {
+                if (!archiveAvailable(context, d, p, source)) return false;
+                continue;
+            }
             if (!present(p, folder(context, spec, d, p))) return false;
         }
         return true;
@@ -127,6 +258,56 @@ final class Install {
     /** Parts in a chosen folder: the folder itself or one of its three parents, else the shallowest
      *  match among at most 512 folders four levels below it. Links never lead outside it. */
     static List<Found> discover(Spec spec, File source) { return discover(spec.distributions, source); }
+
+    /** A folder picked for one edition must never reconfigure the other editions. */
+    static List<Found> discover(Spec.Distribution distribution, File source) {
+        return discover(java.util.Collections.singletonList(distribution), source);
+    }
+
+    static List<Found> discover(List<Spec.Distribution> distributions, Spec.Distribution choosing, File source) {
+        if (choosing.parts.size() != 1 || choosing.parts.get(0).folderGroup.isEmpty()) return discover(choosing, source);
+        Spec.Part original = choosing.parts.get(0), combined = new Spec.Part();
+        combined.id = original.id; combined.marker = original.marker;
+        for (Spec.Distribution d : distributions) for (Spec.Part p : d.parts) if (original.folderGroup.equals(p.folderGroup))
+            for (String required : p.required) if (!combined.required.contains(required)) combined.required.add(required);
+        Spec.Distribution group = new Spec.Distribution(); group.id = choosing.id; group.parts.add(combined);
+        List<Found> result = new ArrayList<>();
+        for (Found found : discover(group, source)) result.add(new Found(choosing, original, found.folder));
+        return result;
+    }
+
+    /** The other distributions' parts in a folder picked for one, as the games' own launchers took
+     *  them (Heroes V: one pick of the folder that holds the shared original + add-on folder and
+     *  Tribes of the East beside it): each folder group once, no fixed part (that needs an import),
+     *  and never a folder found for the chosen distribution or one that holds it too (The Void's
+     *  original needs a subset of its add-on's files), so one installation is never taken for
+     *  another distribution. The launcher takes only those whose distribution is not ready yet. */
+    static List<Found> others(List<Spec.Distribution> distributions, Spec.Distribution choosing, File source, List<Found> chosen) {
+        List<Found> result = new ArrayList<>();
+        HashSet<String> keys = new HashSet<>();
+        for (Spec.Part p : choosing.parts) keys.add(key(choosing, p));
+        for (Spec.Distribution d : distributions) {
+            if (d.id.equals(choosing.id)) continue;
+            boolean open = false;
+            for (Spec.Part p : d.parts) open |= !p.fixed && !keys.contains(key(d, p));
+            if (!open) continue;
+            for (Found f : discover(distributions, d, source))
+                if (!f.part.fixed && keys.add(key(f.distribution, f.part)) && !holds(choosing, chosen, f.folder)) result.add(f);
+        }
+        return result;
+    }
+
+    private static boolean holds(Spec.Distribution choosing, List<Found> chosen, File folder) {
+        for (Spec.Part p : choosing.parts) if (present(p, folder)) return true;
+        for (Found f : chosen) {
+            try {
+                if (f.folder.getCanonicalFile().equals(folder.getCanonicalFile())) return true;
+            } catch (IOException unreadable) {
+                if (f.folder.equals(folder)) return true;
+            }
+        }
+        return false;
+    }
 
     static List<Found> discover(List<Spec.Distribution> distributions, File source) {
         List<Found> result = new ArrayList<>();
@@ -375,6 +556,27 @@ final class Install {
         }
     }
 
+    private static final String NO_MEDIA = ".nomedia";
+
+    private static void protectStaging(File root) throws IOException {
+        File marker = new File(root, NO_MEDIA);
+        if (!marker.createNewFile()) throw new Failure(Failure.READ_ONLY, marker.getPath());
+    }
+
+    /** Called from the file inspection worker for complete folder installs. */
+    static void backfillNoMedia(Context context, File root) {
+        try {
+            File marker = new File(root, NO_MEDIA);
+            if (marker.exists() || !marker.createNewFile()) return;
+            marker = marker.getCanonicalFile();
+            // Older providers hide the subtree on marker insertion. Newer scanners can rescan the directory.
+            MediaScannerConnection.scanFile(context.getApplicationContext(),
+                new String[] {marker.getPath(), marker.getParent()}, null, null);
+        } catch (IOException | RuntimeException e) {
+            Work.warn("cannot backfill .nomedia in " + root, e);
+        }
+    }
+
     static File staging(File target) throws IOException {
         File staged = new File(target.getPath() + PART);
         if (staged.exists()) delete(staged);
@@ -384,12 +586,14 @@ final class Install {
 
     /** Unpacks parts of one archive, checking every file's CRC-32; the job owns the archive. */
     static final class UnpackJob extends Work.Job {
+        final Context context;
         final Zip zip;
         final List<ArchivePart> plans;
         final List<File> targets;
 
         UnpackJob(Context context, Zip zip, List<ArchivePart> plans, List<File> targets) {
             super(Texts.t(context, Texts.JOB_UNPACK), targets.get(0));
+            this.context = context != null ? context.getApplicationContext() : null;
             this.zip = zip;
             this.plans = plans;
             this.targets = targets;
@@ -405,14 +609,22 @@ final class Install {
         }
 
         private void unpack(ArchivePart plan, File target) throws IOException {
+            String problem = context != null ? PortHooks.of(context).installationProblem(context, plan.distribution.id, plan.part.id, target) : null;
+            if (problem != null) throw new IOException(problem);
             long free = Storage.free(target.getParentFile()), required = plan.size + (64L << 20);
             if (free < required) throw new Failure(Failure.FULL, null, required, free);
             File staged = staging(target);
             try {
+                protectStaging(staged);
                 byte[] buffer = new byte[1 << 20];
                 for (int i = 0; i < plan.entries.size(); ++i) {
                     Zip.Entry e = plan.entries.get(i);
                     String path = plan.paths.get(i);
+                    if (NO_MEDIA.equalsIgnoreCase(path)) {
+                        done += e.size;
+                        ++itemsDone;
+                        continue;
+                    }
                     file = path;
                     File out = new File(staged, path);
                     File parent = out.getParentFile();
@@ -433,6 +645,9 @@ final class Install {
                     ++itemsDone;
                 }
                 check();
+                String stagedProblem = context != null ? PortHooks.of(context).installationProblem(context,
+                    plan.distribution.id, plan.part.id, staged) : null;
+                if (stagedProblem != null) throw new IOException(stagedProblem);
                 commit(staged, target);
             } catch (IOException | RuntimeException failure) {
                 delete(staged);
@@ -472,6 +687,7 @@ final class Install {
         private void copy(File source, File target, List<String> files) throws IOException {
             File staged = staging(target);
             try {
+                protectStaging(staged);
                 byte[] buffer = new byte[1 << 20];
                 for (String path : files) {
                     file = path;
@@ -503,6 +719,7 @@ final class Install {
             for (File child : children) {
                 if (isLink(child)) continue;
                 String path = prefix + child.getName();
+                if (NO_MEDIA.equalsIgnoreCase(path)) continue;
                 if (child.isDirectory()) list(child, path + "/", out, needed);
                 else if (wanted(path, needed)) out.add(path);
             }

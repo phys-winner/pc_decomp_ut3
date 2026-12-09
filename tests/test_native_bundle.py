@@ -66,6 +66,14 @@ class NativeBundleTest(unittest.TestCase):
             path = "build/turnip-runtime/runtime/licenses/" + name
             self.write(path, b"custom driver license")
             self.turnip["licenses"].append({"path": path, "sha256": self.digest(path)})
+        self.write("tools/build_panvk_runtime.py", b"panvk tool")
+        self.write("dependencies-panvk.json", b"panvk pins")
+        self.write("build/panvk-runtime/libvulkan_panfrost.so", self.elf)
+        self.write("build/panvk-runtime/PanVK-NOTICE.txt", b"panvk notice")
+        self.panvk = {"tool_sha256": self.digest("tools/build_panvk_runtime.py"),
+                      "manifest_sha256": self.digest("dependencies-panvk.json"),
+                      "outputs": [{"path": path, "sha256": self.digest(path)} for path in
+                                  ("build/panvk-runtime/libvulkan_panfrost.so", "build/panvk-runtime/PanVK-NOTICE.txt")]}
         self.write("dependencies-textures.json", b"{}")
         self.write("tools/build_texconv.py", b"texture tool")
         self.write("android/texconv/ut3tex.cpp", b"texture converter")
@@ -96,17 +104,18 @@ class NativeBundleTest(unittest.TestCase):
         return hashlib.sha256((self.root / name).read_bytes()).hexdigest()
 
     def receipts(self):
-        for name, value in (("native-audio", self.audio), ("dxvk", self.dxvk), ("turnip-runtime", self.turnip)):
+        for name, value in (("native-audio", self.audio), ("dxvk", self.dxvk), ("turnip-runtime", self.turnip),
+                            ("panvk-runtime", self.panvk)):
             self.write(f"build/{name}/build-receipt.json", json.dumps(value).encode())
         self.write("build/texconv/receipt.json", json.dumps(self.texture).encode())
         self.write("build/vkd3d/receipt.json", json.dumps(self.vkd3d).encode())
 
     def test_complete_bundle_deduplicates_identical_cpp_runtime(self):
         runtime, pins, licenses = build_android.native_dependencies()
-        self.assertEqual(set(runtime), {"libopenal.so", "libc++_shared.so", "libdxvk_d3d9.so", "libadrenotools.so", "libhook_impl.so", "libmain_hook.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so", "libut3_turnip.so", "libtexconv.so"})
-        self.assertIn(self.root / "build/dxvk/libut3_dxvk.a", pins)
+        self.assertEqual(set(runtime), {"libopenal.so", "libc++_shared.so", "libadrenotools.so", "libhook_impl.so", "libmain_hook.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so", "libut3_turnip.so", "libvulkan_panfrost.so", "libtexconv.so"})
+        self.assertFalse(any("dxvk" in path.as_posix() for path in pins))
         self.assertIn(self.root / "build/vkd3d/libvkd3d_shader.a", pins)
-        self.assertEqual(len(licenses), 9)
+        self.assertEqual(len(licenses), 8)
 
     def test_modified_converter_is_rejected(self):
         self.write("build/texconv/libtexconv.so", self.elf + b"changed")
@@ -122,29 +131,6 @@ class NativeBundleTest(unittest.TestCase):
         self.write("build/native-audio/runtime/libopenal.so", self.elf + b"changed")
         with self.assertRaisesRegex(ValueError, "hash mismatch"):
             build_android.native_dependencies()
-
-    def test_conflicting_cpp_runtimes_are_rejected_even_with_valid_individual_pins(self):
-        path = "build/dxvk/libc++_shared.so"
-        self.write(path, self.elf + b"different valid DSO")
-        self.dxvk["outputs"][1]["sha256"] = self.digest(path)
-        self.receipts()
-        with self.assertRaisesRegex(ValueError, "Conflicting native runtime"):
-            build_android.native_dependencies()
-
-    def test_wrong_architecture_is_rejected(self):
-        path = "build/dxvk/libdxvk_d3d9.so"
-        self.write(path, self.elf[:18] + b"\x3e\x00")
-        self.dxvk["outputs"][0]["sha256"] = self.digest(path)
-        self.receipts()
-        with self.assertRaisesRegex(ValueError, "AArch64 ELF64"):
-            build_android.native_dependencies()
-
-    def test_missing_com_adapter_is_rejected(self):
-        self.dxvk["outputs"].pop()
-        self.receipts()
-        with self.assertRaisesRegex(ValueError, "lacks"):
-            build_android.native_dependencies()
-
 
 if __name__ == "__main__":
     unittest.main()

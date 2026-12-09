@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from build_android import WRAPS
+from build_android import WRAPS, VORBIS_FLAGS
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
@@ -38,7 +38,7 @@ def main():
     objects = [o for o in objects if o.stem not in skip]
     flags = ["--target=aarch64-linux-android29", "-O1", "-g", "-fno-strict-aliasing", "-fwrapv", "-ffp-contract=off",
              "-DRECOMP_X87_WINDOW", "-Iandroid/runtime", "-Iandroid/host", "-Igenerated", "-Ireference/mojoshader",
-             "-DUT3_ANDROID_APP", "-std=gnu11", "-w"] + ["-D" + d for d in a.define]
+             "-DUT3_ANDROID_APP", "-std=gnu11", "-w", *VORBIS_FLAGS] + ["-D" + d for d in a.define]
     a.output.parent.mkdir(parents=True, exist_ok=True)
     rsp = a.output.with_suffix(".rsp")
     rsp.write_text("\n".join('"' + o.as_posix() + '"' for o in objects))
@@ -46,7 +46,7 @@ def main():
     cmd = [str(clang), *flags, str(a.test), "@" + str(rsp), "-o", str(a.output), "-Wl,-z,max-page-size=16384",
            "-Wl,--allow-multiple-definition", *["-Wl,--wrap=" + w for w in WRAPS], str(ROOT / "build/dxvk/libut3_dxvk.a"), "-L" + str(runtime),
            str(ROOT / "build/vkd3d/libvkd3d_shader.a"), "-Wl,--exclude-libs,libvkd3d_shader.a",
-           "-lc++_shared", "-lm", "-ldl", "-llog", "-landroid", "-lEGL", "-lGLESv3", "-laaudio", "-lz"]
+           "-lc++_shared", "-lm", "-ldl", "-llog", "-landroid", "-lEGL", "-lGLESv3", "-lvulkan", "-laaudio", "-lz"]
     if "android_main" in skip:
         cmd.append("-Wl,--defsym=ut3_dxvk_native_window=0")   # the app entry's window for DXVK; never reached
     subprocess.run(cmd, cwd=ROOT, check=True)

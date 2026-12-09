@@ -137,7 +137,72 @@ void __wrap_sub_0116C250(void)
     g_esp += 12;
 }
 
+/* The octree traversal chooses the first and next child from ray/plane
+ * intersection times. Keep the original COMISS ordering for ties and NaNs. */
+extern void __real_sub_011562C0(void), __real_sub_01156340(void);
+
+static void octree_plane_flags(float left, float right)
+{
+    g_flag_a = SSE_COMI(left, right);
+    g_flag_k = FK_EFLAGS;
+    g_flag_b = 0;
+    g_flag_cf = g_flag_a & 1u;
+}
+
+static void octree_child_bit(uint32_t mask, uint32_t bit, float left, float right)
+{
+    if (left > right) {
+        g_eax = mask | bit;
+        g_flag_k = FK_TEST;
+        g_flag_a = g_flag_b = g_eax;
+        g_flag_cf = 0;
+    } else {
+        g_eax = mask;
+        octree_plane_flags(left, right);
+    }
+}
+
+void __wrap_sub_011562C0(void)
+{
+    if (collision_mode != 1) { __real_sub_011562C0(); return; }
+    const float x = g_xmm[0].f32[0], y = g_xmm[1].f32[0];
+    const uint32_t z_bits = ARG(0);
+    const float z = sse_f32(z_bits);
+    if (x > y) {
+        g_xmm[1] = (xmm_t){.u64 = {z_bits, 0}};
+        if (x > z)
+            octree_child_bit(x > MEMF(g_esp + 12) ? 2 : 0, 1, x, MEMF(g_esp + 16));
+        else
+            octree_child_bit(z > MEMF(g_esp + 8) ? 4 : 0, 2, z, MEMF(g_esp + 12));
+    } else {
+        g_xmm[0] = (xmm_t){.u64 = {z_bits, 0}};
+        const float plane_x = MEMF(g_esp + 8);
+        if (y > z)
+            octree_child_bit(y > plane_x ? 4 : 0, 1, y, MEMF(g_esp + 16));
+        else
+            octree_child_bit(z > plane_x ? 4 : 0, 2, z, MEMF(g_esp + 12));
+    }
+    g_esp += 4;
+}
+
+void __wrap_sub_01156340(void)
+{
+    if (collision_mode != 1) { __real_sub_01156340(); return; }
+    const float x = g_xmm[0].f32[0], y = g_xmm[1].f32[0];
+    const uint32_t z_bits = ARG(2);
+    const float z = sse_f32(z_bits);
+    const int use_y = x > y;
+    g_xmm[use_y ? 0 : 1] = (xmm_t){.u64 = {z_bits, 0}};
+    const float near_plane = use_y ? y : x;
+    if (z > near_plane) g_eax = ARG(use_y ? 0 : 1);
+    octree_plane_flags(z, near_plane);
+    g_esp += 4;
+}
+
 void void_collision_native_init(void)
 {
+    collision_mode_load();
     void_dispatch_add(0x0116C250u, __wrap_sub_0116C250);
+    void_dispatch_add(0x011562C0u, __wrap_sub_011562C0);
+    void_dispatch_add(0x01156340u, __wrap_sub_01156340);
 }

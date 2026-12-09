@@ -6,6 +6,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import org.ut3.port.launcher.Launch;
 import org.ut3.port.launcher.PortHooks;
 
 /** The launcher's link to UT3's own settings (port.json "app.hooks"): the renderer is an option of
@@ -14,9 +16,14 @@ import org.ut3.port.launcher.PortHooks;
  *  localization GameSettings.validateLanguage requires. Runs in the launcher's process: no
  *  GameActivity, no native library. */
 public final class LauncherHooks implements PortHooks {
+    @Override public void migrate(Context context) {
+        try { UserData.prepare(context); }
+        catch (IOException error) { throw new IllegalStateException("Could not migrate UT3 userdata", error); }
+    }
+
     @Override public String renderer(Context context) {
         try {
-            return new PortPreferences(context.getExternalFilesDir(null)).getString("renderer", null);
+            return new PortPreferences(UserData.root(context)).getString("renderer", null);
         } catch (IOException error) {
             return null;
         }
@@ -24,11 +31,21 @@ public final class LauncherHooks implements PortHooks {
 
     @Override public void setRenderer(Context context, String mode) {
         try {
-            PortPreferences preferences = new PortPreferences(context.getExternalFilesDir(null));
+            PortPreferences preferences = new PortPreferences(UserData.prepare(context));
             preferences.put("renderer", mode);
             preferences.save();
         } catch (IOException error) {
             android.util.Log.w("UT3", "launcher: renderer setting: " + error);
+        }
+    }
+
+    @Override public String rendererWarning(Context context, String mode, String gpu, String driver) {
+        if (!"vulkan".equals(mode) || !gpu.toLowerCase(Locale.ROOT).contains("powervr")) return null;
+        switch (Launch.language(context)) {
+        case "ru": return "При сбое драйвера PowerVR глубина и трафарет очищаются отдельным проходом.";
+        case "de": return "Bei betroffenen PowerVR-Treibern werden Tiefen- und Schablonenpuffer getrennt gelöscht.";
+        case "pl": return "Na sterownikach PowerVR z tym błędem bufory głębi i szablonu są czyszczone w osobnym przebiegu.";
+        default: return "Affected PowerVR drivers clear depth and stencil in a separate pass.";
         }
     }
 
@@ -37,8 +54,8 @@ public final class LauncherHooks implements PortHooks {
         if (!"game".equals(part) || folder == null || !folder.isDirectory()) return Collections.emptyList();
         String language = "INT";
         try {
-            language = new PortPreferences(context.getExternalFilesDir(null)).getString("language",
-                GameSettings.defaultLanguage(folder, java.util.Locale.getDefault()));
+            String preferred = new PortPreferences(UserData.root(context)).getString("language", null);
+            language = GameSettings.languageForLaunch(folder, preferred, java.util.Locale.getDefault());
         } catch (IOException error) {
             android.util.Log.w("UT3", "launcher: language setting: " + error);
         }

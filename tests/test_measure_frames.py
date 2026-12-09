@@ -150,7 +150,8 @@ class CaptureCleanupTest(unittest.IsolatedAsyncioTestCase):
                 with patch.object(measurement, "Adb", return_value=fake), \
                         patch.object(measurement, "verify", new=AsyncMock(return_value=identity)), \
                         patch.object(measurement, "receipt", new=AsyncMock(return_value={})), \
-                        patch.object(measurement, "epoch", new=AsyncMock(return_value="100.0")):
+                        patch.object(measurement, "epoch", new=AsyncMock(return_value="100.0")), \
+                        patch.object(measurement.asyncio, "sleep", new=AsyncMock()):
                     with self.assertRaises((ValueError, RuntimeError)):
                         await measurement.capture(args)
                 self.assertEqual(sum(call[-1] == "-disable" for call in fake.calls), 1)
@@ -161,10 +162,12 @@ class CaptureCleanupTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_latency_failure_cleanup_and_success_quoted_exact_target_only(self):
         class FakeAdb:
-            def __init__(self, failure): self.failure, self.calls, self.latency_calls = failure, [], 0
+            def __init__(self, failure): self.failure, self.calls, self.latency_calls, self.dumps = failure, [], 0, 0
             async def __call__(self, *args):
                 self.calls.append(args)
-                if args[-1] == "-dump": return LAYER
+                if args[-1] == "-dump":
+                    self.dumps += 1
+                    return "" if self.dumps == 1 else LAYER
                 if "--latency" in args:
                     self.latency_calls += 1
                     self_test_layer = LAYER.split("layerName = ")[1].splitlines()[0]
@@ -190,6 +193,7 @@ class CaptureCleanupTest(unittest.IsolatedAsyncioTestCase):
                 report = json.loads((args.out / "receipt.json").read_text())
                 self.assertEqual(report["result"], "FAILED" if failure else "CAPTURED")
                 if not failure:
+                    self.assertEqual(fake.dumps, 3)
                     self.assertEqual(report["actual_present"]["unique_post_baseline_presents"], 2)
                     self.assertEqual(report["layers"][0]["average_fps_bucket_estimate"], 59.8)
                     self.assertNotIn("average_fps", report["layers"][0])

@@ -13,6 +13,8 @@
 #include <errno.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <time.h>
+#include <ctype.h>
 
 #define PAGES (1u << 20)               /* 4 GiB / 4 KiB */
 #define GRANULES (1u << 16)            /* 4 GiB / 64 KiB */
@@ -43,6 +45,54 @@ static uint16_t alloc_protect[PAGES];  /* initial protection, valid at the base 
 static uint8_t granule_used[GRANULES];
 static pthread_mutex_t vm_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t host_pages = 1;        /* guest pages per host page: 1 (4 KiB) or 4 (16 KiB) */
+
+/* Private switch/ownership state: no shared header changes. */
+static int mem_trim;
+static uint8_t heap_reservation[PAGES];
+static uint64_t trim_released, trim_decommitted, trim_last_ns;
+
+void void_mem_trim_init(void)
+{
+    static int initialized;
+    if (initialized) return;
+    initialized = 1;
+    char path[2048], text[64];
+    const char *root = void_data_dir();
+    if (root && snprintf(path, sizeof path, "%s/mem-trim", root) < (int)sizeof path) {
+        FILE *f = fopen(path, "r");
+        if (f) {
+            size_t n = fread(text, 1, sizeof text - 1, f);
+            text[n] = 0;
+            if (!ferror(f) && feof(f) && !memchr(text, 0, n)) {
+                char *at = text;
+                while (isspace((unsigned char)*at)) ++at;
+                int value = *at == '1' ? 1 : *at == '2' ? 2 : 0;
+                if (*at) ++at;
+                while (isspace((unsigned char)*at)) ++at;
+                if (!*at) mem_trim = value;
+            }
+            fclose(f);
+        }
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    trim_last_ns = (uint64_t)now.tv_sec * 1000000000u + now.tv_nsec;
+    void_log("[mem] trim switch: %s", mem_trim == 2 ? "2" : mem_trim == 1 ? "1" : "off");
+}
+
+/* Called under vm_lock; totals are bytes successfully returned this interval. */
+static void trim_log(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t ns = (uint64_t)now.tv_sec * 1000000000u + now.tv_nsec;
+    if ((trim_released || trim_decommitted) && ns - trim_last_ns >= 5000000000ull) {
+        void_log("[mem] trim released=%.3f MiB decommitted=%.3f MiB",
+            trim_released / 1048576.0, trim_decommitted / 1048576.0);
+        trim_released = trim_decommitted = 0;
+        trim_last_ns = ns;
+    }
+}
 
 static uint32_t guest_user_top = GUEST_USER_TOP;
 uint32_t void_vm_user_top(void) { return guest_user_top; }
@@ -218,6 +268,7 @@ static int reserve_exact(uint32_t address, uint32_t size, uint32_t protect)
     uint32_t pages = (uint32_t)(((uint64_t)size + GUEST_PAGE - 1) / GUEST_PAGE);
     set_pages(address >> 12, pages, ST_RESERVE, 0, address >> 12);
     alloc_protect[address >> 12] = (uint16_t)protect;
+    if (mem_trim) heap_reservation[address >> 12] = 0;
     return 1;
 }
 
@@ -521,13 +572,91 @@ static void *guest_sys_alloc(size_t size)
 {
     if (size > 0x7FFF0000u) return (void *)MFAIL;
     uint32_t va = void_vm_alloc(0, (uint32_t)size, MEM_RESERVE_ | MEM_COMMIT_, PAGE_READWRITE_);
+    if (va && mem_trim) {
+        pthread_mutex_lock(&vm_lock);
+        heap_reservation[va >> 12] = 1;
+        pthread_mutex_unlock(&vm_lock);
+    }
     return va ? GPTR(va) : (void *)MFAIL;
+}
+
+/* Release only host-aligned, unshared reservations. Failure is a safe leak:
+ * once any range has been returned, dlmalloc must still see callback success. */
+static void trim_release_reservation(uint32_t base, uint32_t limit)
+{
+    if (base % host_pages || host_page_shared(limit - 1, base, limit - 1)) return;
+    size_t bytes = (size_t)(limit - base) << 12;
+    /* A short reservation still owns its whole 64 KiB granule; round
+     * the host mapping only after excluding committed neighbours. */
+    size_t host_bytes = (bytes + ((size_t)host_pages << 12) - 1) &
+        ~(((size_t)host_pages << 12) - 1);
+    if (mmap(GPTR(base << 12), host_bytes, PROT_NONE,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED) {
+        set_pages(base, limit - base, ST_FREE, 0, 0);
+        alloc_protect[base] = 0;
+        heap_reservation[base] = 0;
+        for (uint32_t g = base >> 4; g < ((limit + 15) >> 4); ++g) granule_used[g] = 0;
+        trim_released += bytes;
+    }
+    /* On failure keep the mapping as an unreachable leak. Never report
+     * failure after another reservation may already have been returned. */
 }
 
 static int guest_sys_free(void *p, size_t size)
 {
-    (void)size;
-    return void_vm_free(GVA(p), 0, MEM_RELEASE_) ? 0 : -1;
+    if (!mem_trim) return void_vm_free(GVA(p), 0, MEM_RELEASE_) ? 0 : -1;
+    uintptr_t host = (uintptr_t)p;
+    if (host < VOID_GUEST_BASE || host - VOID_GUEST_BASE >= VOID_GUEST_SPAN) return -1;
+    uint32_t va = GVA(p);
+    if (!size || (va & (GUEST_PAGE - 1)) || (size & (GUEST_PAGE - 1)) ||
+        size > guest_user_top || (uint64_t)va + size > guest_user_top) return -1;
+    uint32_t first = va >> 12, end = (uint32_t)(((uint64_t)va + size) >> 12);
+    pthread_mutex_lock(&vm_lock);
+    /* Validate the ENTIRE range before any return, including heap ownership. */
+    for (uint32_t q = first; q < end; ++q) {
+        if (page_state[q] == ST_FREE || !heap_reservation[page_alloc[q]]) {
+            pthread_mutex_unlock(&vm_lock);
+            return -1;
+        }
+    }
+    for (uint32_t at = first; at < end;) {
+        uint32_t base = page_alloc[at], limit = base;
+        while (limit < PAGES && page_state[limit] != ST_FREE && page_alloc[limit] == base) ++limit;
+        uint32_t stop = limit < end ? limit : end;
+        if (at == base && stop == limit && !(base % host_pages) &&
+            !host_page_shared(limit - 1, base, limit - 1)) {
+            trim_release_reservation(base, limit);
+        } else {
+            /* Only whole host pages strictly inside the range can be dropped.
+             * Shared boundary pages are cleared without touching live neighbours. */
+            uint32_t from = at - at % host_pages;
+            for (uint32_t run = from; run < stop; run += host_pages) {
+                if (host_page_shared(run, at, stop - 1)) {
+                    if (mprotect(GPTR(run << 12), (size_t)host_pages << 12, PROT_READ | PROT_WRITE))
+                        void_fatal("mem-trim boundary mprotect failed");
+                    for (uint32_t q = run; q < run + host_pages; ++q)
+                        if (q >= at && q < stop && page_state[q] == ST_COMMIT)
+                            memset(GPTR(q << 12), 0, GUEST_PAGE);
+                } else if (!madvise(GPTR(run << 12), (size_t)host_pages << 12, MADV_DONTNEED)) {
+                    /* Count physical host ranges, not 4 KiB boundary zeroing. */
+                    trim_decommitted += (size_t)host_pages << 12;
+                }
+            }
+            if (!host_protect(at, stop - 1, PROT_NONE))
+                void_fatal("mem-trim protection failed after return");
+            for (uint32_t q = at; q < stop; ++q) { page_state[q] = ST_RESERVE; page_protect[q] = 0; }
+            int committed = 0;
+            for (uint32_t q = base; q < limit && !committed; ++q)
+                committed = page_state[q] == ST_COMMIT;
+            /* Earlier trims can leave a reserved tail outside this request.
+             * Once the retained prefix is gone, no dlmalloc-owned page is live. */
+            if (!committed) trim_release_reservation(base, limit);
+        }
+        at = stop;
+    }
+    trim_log();
+    pthread_mutex_unlock(&vm_lock);
+    return 0;
 }
 
 /* A heap handle is the guest VA of a small descriptor, so it looks like the
@@ -605,6 +734,23 @@ int void_heap_free(uint32_t handle, uint32_t block)
     if (!h || !block_valid(handle, block)) {
         void_log("[void] HeapFree(%08X, %08X): not a block of this heap (caller %08X)", handle, block, g_cur_func);
         return 0;
+    }
+    if (mem_trim == 2) {
+        uint32_t size = MEM32(block - 8);
+        if (size >= 256u * 1024u &&
+            (uint64_t)size + 8 <= mspace_usable_size(GPTR(block - 8)) &&
+            void_vm_writable(block, size)) {
+            uint64_t page = (uint64_t)host_pages * GUEST_PAGE;
+            uint64_t start = ((uint64_t)block + 64 + page - 1) & ~(page - 1);
+            uint64_t end = ((uint64_t)block + size) & ~(page - 1);
+            if (end > start) {
+                pthread_mutex_lock(&vm_lock);
+                if (!madvise(GPTR((uint32_t)start), (size_t)(end - start), MADV_DONTNEED))
+                    trim_decommitted += end - start;
+                trim_log();
+                pthread_mutex_unlock(&vm_lock);
+            }
+        }
     }
     MEM32(block - 4) = 0;
     mspace_free(h->space, GPTR(block - 8));

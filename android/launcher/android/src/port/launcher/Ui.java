@@ -1,26 +1,31 @@
 package port.launcher;
 
-import android.animation.ValueAnimator;
-import android.graphics.LinearGradient;
-import android.graphics.Matrix;
-import android.graphics.Path;
-import android.graphics.Shader;
-import android.os.SystemClock;
-import android.provider.Settings;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.animation.ValueAnimator;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.ClipDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.os.Build;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.view.Gravity;
+import android.view.Surface;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.accessibility.AccessibilityEvent;
@@ -39,7 +44,8 @@ final class Ui {
 
     final Activity activity;
     final int[] background;
-    final int card, cardStroke, cell, accent, accentDark, primaryFill, playGlow, playParticles, text, muted, error, good;
+    final int card, cardStroke, cell, accent, accentDark, primaryFill, playGlow, playParticles, playFill, text, muted, error, good;
+    final String playParticleStyle;
     final Typeface titleFont, bold, regular;
 
     Ui(Activity activity) {
@@ -61,6 +67,8 @@ final class Ui {
         text = colour(t, "text", 0xFFF2F4F7);
         playGlow = colour(t, "playGlow", accent);
         playParticles = colour(t, "playParticles", text);
+        playFill = colour(t, "playFill", Color.BLACK);
+        playParticleStyle = t.optString("playParticleStyle", "magic");
         muted = colour(t, "muted", 0xFFA7AFBC);
         error = colour(t, "error", 0xFFFF8C7A);
         good = colour(t, "good", 0xFF9FD59A);
@@ -86,7 +94,10 @@ final class Ui {
 
     int dp(float v) { return Math.round(v * activity.getResources().getDisplayMetrics().density); }
 
-    boolean wide() { return activity.getResources().getConfiguration().screenWidthDp >= 720; }
+    boolean wide() {
+        android.content.res.Configuration c = activity.getResources().getConfiguration();
+        return c.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE && c.screenWidthDp >= 720;
+    }
 
     Drawable backdrop() {
         return background.length == 1 ? new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[] {background[0], background[0]})
@@ -137,7 +148,7 @@ final class Ui {
         return c;
     }
 
-    TextView label(String value, float sp, int colour) {
+    TextView label(CharSequence value, float sp, int colour) {
         TextView t = new TextView(activity);
         t.setText(value);
         t.setTextSize(sp);
@@ -185,22 +196,47 @@ final class Ui {
 
     void attention(TextView button, boolean sparkle) {
         ((ActionButton) button).effect = sparkle ? 2 : 1;
-        if (sparkle) button.setTextColor(text);
+        if (sparkle) {
+            ActionButton play = (ActionButton) button;
+            button.setTextColor(text);
+            if (play.particleStyle == 5) {
+                GradientDrawable space = new GradientDrawable();
+                space.setCornerRadius(dp(14));
+                space.setColor(play.starFill);
+                space.setStroke(dp(1), accentDark);
+                button.setBackground(space);
+            }
+        }
         button.invalidate();
     }
 
-    private final class ActionButton extends TextView {
+    private final class ActionButton extends TextView implements SensorEventListener {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path clip = new Path();
         private final Matrix shift = new Matrix();
-        private final int glow, particles;
+        private final int glow, particles, particleStyle, starFill;
         private final LinearGradient sheen;
+        private final float[] particleX = new float[6], particlePhase = new float[6];
+        private final Path water = new Path();
+        private final Path plumbob = new Path();
+        private SensorManager sensors;
+        private boolean listening;
+        private float tilt, waterTilt, ripple;
         int effect;
 
         ActionButton(JSONObject theme) {
             super(activity);
             glow = colour(theme, "playGlow", playGlow);
             particles = colour(theme, "playParticles", playParticles);
+            String style = theme == null ? playParticleStyle : theme.optString("playParticleStyle", playParticleStyle);
+            if (!"magic".equals(style) && !"snow".equals(style) && !"embers".equals(style) && !"water".equals(style) && !"plumbob".equals(style) && !"stars".equals(style)) style = playParticleStyle;
+            particleStyle = "stars".equals(style) ? 5 : "plumbob".equals(style) ? 4 : "water".equals(style) ? 3 : "snow".equals(style) ? 1 : "embers".equals(style) ? 2 : 0;
+            starFill = colour(theme, "playFill", playFill);
+            java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
+            for (int i = 0; i < particleX.length; ++i) {
+                particleX[i] = particleStyle == 4 ? (i + .5f) / particleX.length : 0.1f + 0.8f * random.nextFloat();
+                particlePhase[i] = random.nextFloat();
+            }
             int rgb = particles & 0x00FFFFFF;
             sheen = new LinearGradient(0, 0, dp(80), 0,
                 new int[] {rgb, 0x28000000 | rgb, rgb}, null, Shader.TileMode.CLAMP);
@@ -214,18 +250,150 @@ final class Ui {
 
         @Override public void onWindowFocusChanged(boolean focused) {
             super.onWindowFocusChanged(focused);
+            updateSensors();
             invalidate();
         }
 
         @Override protected void onWindowVisibilityChanged(int visibility) {
             super.onWindowVisibilityChanged(visibility);
+            updateSensors();
             invalidate();
+        }
+
+        @Override protected void onAttachedToWindow() { super.onAttachedToWindow(); updateSensors(); }
+        @Override protected void onDetachedFromWindow() {
+            if (sensors != null) sensors.unregisterListener(this);
+            listening = false;
+            super.onDetachedFromWindow();
+        }
+
+        private void updateSensors() {
+            if (particleStyle != 3) return;
+            boolean active = isAttachedToWindow() && hasWindowFocus() && getWindowVisibility() == View.VISIBLE
+                && isShown() && ValueAnimator.areAnimatorsEnabled();
+            if (active == listening) return;
+            if (sensors == null) sensors = (SensorManager) activity.getSystemService(android.content.Context.SENSOR_SERVICE);
+            if (sensors == null) return;
+            listening = active;
+            if (!active) { sensors.unregisterListener(this); return; }
+            Sensor gravity = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY);
+            if (gravity == null) gravity = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+            if (gravity != null) sensors.registerListener(this, gravity, SensorManager.SENSOR_DELAY_GAME);
+            Sensor gyro = sensors.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+            if (gyro != null) sensors.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME);
+        }
+
+        @Override public void onSensorChanged(SensorEvent event) {
+            if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+                ripple = Math.min(dp(4), ripple + Math.abs(event.values[2]) * dp(.3f));
+                return;
+            }
+            float x = event.values[0], y = event.values[1];
+            int rotation = getDisplay() != null ? getDisplay().getRotation() : Surface.ROTATION_0;
+            float horizontal = rotation == Surface.ROTATION_90 ? -y : rotation == Surface.ROTATION_270 ? y
+                : rotation == Surface.ROTATION_180 ? -x : x;
+            float vertical = rotation == Surface.ROTATION_90 ? x : rotation == Surface.ROTATION_270 ? -x
+                : rotation == Surface.ROTATION_180 ? -y : y;
+            if (Math.hypot(horizontal, vertical) > 1)
+                tilt = Math.max(-1, Math.min(1, horizontal / Math.max(2, Math.abs(vertical))));
+        }
+
+        @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
+
+        private void drawWater(Canvas canvas, float phase, boolean motion) {
+            waterTilt += (tilt - waterTilt) * .25f;
+            ripple *= .96f;
+            float w = getWidth(), h = getHeight(), slope = motion ? waterTilt : 0;
+            float level = waterLevel(w, h, slope);
+            water.reset();
+            water.moveTo(0, h);
+            for (int i = 0; i <= 48; ++i) {
+                float x = w * i / 48;
+                float wave = motion ? (float) Math.sin(x / Math.max(1, w) * Math.PI * 4 + phase * Math.PI * 2)
+                    * (dp(1.2f) + ripple) : 0;
+                water.lineTo(x, level + (x - w / 2) * slope + wave);
+            }
+            water.lineTo(w, h); water.close();
+            paint.setColor(0xFF146D86); paint.setAlpha(210);
+            canvas.drawPath(water, paint);
+            int saved = canvas.save();
+            canvas.clipPath(water);
+            paint.setColor(0xFF80E8F0); paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(1));
+            for (int i = 0; i < particleX.length; ++i) {
+                float age = (phase + particlePhase[i]) % 1;
+                float x = w * particleX[i] + (float) Math.sin(age * 8 + i) * dp(4);
+                float surface = level + (x - w / 2) * slope;
+                float y = h - age * (h - Math.max(0, surface));
+                float radius = dp(2 + i % 3);
+                paint.setAlpha((int) (170 * Math.sin(age * Math.PI)));
+                canvas.drawCircle(x, y, radius, paint);
+                paint.setAlpha(90);
+                canvas.drawCircle(x - radius * .3f, y - radius * .3f, dp(.6f), paint);
+            }
+            paint.setStyle(Paint.Style.FILL);
+            canvas.restoreToCount(saved);
+        }
+
+        private void drawPlumbob(Canvas canvas, float x, float y, float fade) {
+            float h = dp(7) * (.75f + .25f * fade), w = h * .6f;
+            float dx = dp(.75f), dy = dp(1);
+            plumbob.reset();
+            plumbob.moveTo(x + dx, y - h + dy); plumbob.lineTo(x + w + dx, y + dy);
+            plumbob.lineTo(x + dx, y + h + dy); plumbob.lineTo(x - w + dx, y + dy); plumbob.close();
+            paint.setColor(Color.BLACK); paint.setAlpha((int) (70 * fade));
+            canvas.drawPath(plumbob, paint);
+            plumbob.reset();
+            plumbob.moveTo(x, y - h); plumbob.lineTo(x + w, y);
+            plumbob.lineTo(x, y + h); plumbob.lineTo(x - w, y); plumbob.close();
+            paint.setColor(particles); paint.setAlpha((int) (220 * fade));
+            canvas.drawPath(plumbob, paint);
+            plumbob.reset();
+            plumbob.moveTo(x, y - h); plumbob.lineTo(x - w, y); plumbob.lineTo(x, y + h / 6); plumbob.close();
+            paint.setColor(0xFFB8F580); paint.setAlpha((int) (220 * fade));
+            canvas.drawPath(plumbob, paint);
+            plumbob.reset();
+            plumbob.moveTo(x, y - h); plumbob.lineTo(x, y + h / 6); plumbob.lineTo(x + w, y); plumbob.close();
+            paint.setColor(0xFF56BF35); paint.setAlpha((int) (220 * fade));
+            canvas.drawPath(plumbob, paint);
+            plumbob.reset();
+            plumbob.moveTo(x, y + h / 6); plumbob.lineTo(x, y + h); plumbob.lineTo(x + w, y); plumbob.close();
+            paint.setColor(0xFF267D22); paint.setAlpha((int) (220 * fade));
+            canvas.drawPath(plumbob, paint);
+        }
+
+        private void drawStars(Canvas canvas, boolean motion) {
+            float w = getWidth(), h = getHeight();
+            float margin = dp(4);
+            float span = w + margin * 2;
+            double seconds = motion ? SystemClock.uptimeMillis() / 1000.0 : 0;
+            int saved = canvas.save();
+            canvas.clipPath(clip);
+            for (int i = 0; i < 32; ++i) {
+                float x = (float)(((i * .618033989 % 1) * span + seconds * dp(1 + i % 3)) % span) - margin;
+                float y = (float)(.08 + .84 * (i * .754877666 % 1)) * h;
+                paint.setColor(particles);
+                paint.setAlpha(90 + (i * 47) % 132);
+                float r = Math.max(.7f, dp(i % 7 == 0 ? 1.25f : .65f));
+                canvas.drawCircle(x, y, r, paint);
+                if (i % 7 == 0) {
+                    paint.setStrokeWidth(Math.max(1, dp(.5f)));
+                    canvas.drawLine(x - 2*r, y, x + 2*r, y, paint);
+                    canvas.drawLine(x, y - 2*r, x, y + 2*r, paint);
+                }
+            }
+            canvas.restoreToCount(saved);
+            if (motion && hasWindowFocus() && getWindowVisibility() == View.VISIBLE && isShown()) postInvalidateDelayed(50);
         }
 
         @Override protected void onDraw(Canvas canvas) {
             if (effect != 0 && isEnabled()) {
                 boolean motion = Build.VERSION.SDK_INT >= 26 ? ValueAnimator.areAnimatorsEnabled()
                     : Settings.Global.getFloat(activity.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0;
+                if (effect == 2 && particleStyle == 5) {
+                    drawStars(canvas, motion);
+                    super.onDraw(canvas);
+                    return;
+                }
                 float phase = motion ? (SystemClock.uptimeMillis() % 3600) / 3600f : 0.25f;
                 float pulse = (float) (0.5 - 0.5 * Math.cos(phase * Math.PI * 2));
                 float inset = dp(1);
@@ -239,7 +407,8 @@ final class Ui {
                 paint.setAlpha((int) (45 + 85 * pulse));
                 canvas.drawRoundRect(inset, inset, getWidth() - inset, getHeight() - inset, dp(13), dp(13), paint);
                 paint.setStyle(Paint.Style.FILL);
-                if (effect == 2) {
+                if (effect == 2 && particleStyle == 3) drawWater(canvas, phase, motion);
+                if (effect == 2 && particleStyle != 3) {
                     shift.setTranslate(-dp(80) + phase * (getWidth() + dp(160)), 0);
                     sheen.setLocalMatrix(shift);
                     paint.setShader(sheen);
@@ -247,17 +416,34 @@ final class Ui {
                     canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
                     paint.setShader(null);
                     paint.setColor(particles);
-                    for (int i = 0; i < 6; ++i) {
-                        float age = (phase + i / 6f) % 1;
-                        float x = getWidth() * (0.08f + ((i * 0.173f) % 0.84f));
-                        float y = getHeight() * (0.95f - age * 0.85f);
-                        float radius = dp(1.5f) * (float) Math.sin(age * Math.PI);
-                        paint.setAlpha((int) (190 * Math.sin(age * Math.PI)));
-                        canvas.drawCircle(x, y, radius, paint);
-                        if (i % 2 == 0) {
-                            paint.setStrokeWidth(dp(1));
+                    paint.setStrokeWidth(dp(1));
+                    for (int i = 0; i < particleX.length; ++i) {
+                        float age = (phase + particlePhase[i]) % 1;
+                        float fade = (float) Math.sin(age * Math.PI);
+                        float sway = (float) Math.sin((age + particlePhase[i]) * Math.PI * 2);
+                        float x = getWidth() * (particleX[i] + 0.025f * sway);
+                        float y = getHeight() * (particleStyle == 1 ? 0.05f + age * 0.9f
+                            : particleStyle == 2 ? 0.95f - age * 0.9f : 0.5f + 0.25f * sway);
+                        if (particleStyle == 4) {
+                            drawPlumbob(canvas, x, y, fade);
+                            continue;
+                        }
+                        float radius = dp(1.5f) * (particleStyle == 1 ? 0.55f + 0.25f * fade : fade);
+                        paint.setAlpha((int) (190 * fade));
+                        canvas.drawCircle(x, y, radius * (particleStyle == 2 ? 0.7f : 0.35f), paint);
+                        if (particleStyle == 2) {
+                            paint.setAlpha((int) (85 * fade));
+                            canvas.drawLine(x, y + radius * 0.4f, x, y + radius * 3, paint);
+                        } else {
                             canvas.drawLine(x - radius * 2, y, x + radius * 2, y, paint);
-                            canvas.drawLine(x, y - radius * 2, x, y + radius * 2, paint);
+                            if (particleStyle == 1) {
+                                canvas.drawLine(x - radius, y - radius * 1.732f, x + radius, y + radius * 1.732f, paint);
+                                canvas.drawLine(x - radius, y + radius * 1.732f, x + radius, y - radius * 1.732f, paint);
+                            } else {
+                                canvas.drawLine(x, y - radius * 2, x, y + radius * 2, paint);
+                                canvas.drawLine(x - radius, y - radius, x + radius, y + radius, paint);
+                                canvas.drawLine(x - radius, y + radius, x + radius, y - radius, paint);
+                            }
                         }
                     }
                 }
@@ -266,6 +452,20 @@ final class Ui {
             }
             super.onDraw(canvas);
         }
+    }
+
+    /** Height of a tilted surface with 80% of the rectangular button below it. */
+    static float waterLevel(float width, float height, float slope) {
+        double span = Math.abs(slope) * width;
+        if (span < .0001) return height * .2f;
+        double lo = -span / 2, hi = height + span / 2;
+        for (int i = 0; i < 24; ++i) {
+            double level = (lo + hi) / 2, a = height - level + span / 2, b = height - level - span / 2;
+            double aa = Math.max(0, a), ab = Math.max(0, a - height), ba = Math.max(0, b), bb = Math.max(0, b - height);
+            double area = (aa * aa - ab * ab - ba * ba + bb * bb) / (2 * span);
+            if (area > height * .8) lo = level; else hi = level;
+        }
+        return (float) ((lo + hi) / 2);
     }
 
     /** Buttons side by side (wide screens) or stacked. */
@@ -294,6 +494,7 @@ final class Ui {
         row.addView(heading((expanded ? "▾ " : "▸ ") + title));
         if (summary != null && !summary.isEmpty()) {
             TextView status = label(summary, 13, colour);
+            status.setTypeface(bold, Typeface.BOLD);
             status.setGravity(Gravity.END);
             status.setPadding(dp(8), 0, 0, 0);
             row.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
@@ -358,10 +559,13 @@ final class Ui {
     }
 
     /** A tappable choice: title, hint, a stroke when chosen, faded when unavailable. */
-    View choice(String title, String hint, boolean chosen, boolean available, Runnable action) {
+    /** A selectable row; the hint may carry spans (the renderer row's green texture line). */
+    View choice(String title, CharSequence hint, boolean chosen, boolean available, Runnable action) {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.VERTICAL);
         row.setTag(title);
+        row.setSelected(chosen);
+        row.setEnabled(available);
         row.setPadding(dp(12), dp(8), dp(12), dp(8));
         GradientDrawable bg = new GradientDrawable();
         bg.setCornerRadius(dp(12));
@@ -369,7 +573,7 @@ final class Ui {
         if (chosen) bg.setStroke(dp(2), accent);
         row.setBackground(bg);
         row.addView(label(title, 15, available ? text : muted));
-        if (hint != null && !hint.isEmpty()) row.addView(label(hint, 12, muted));
+        if (hint != null && hint.length() > 0) row.addView(label(hint, 12, muted));
         row.setAlpha(available ? 1f : 0.55f);
         if (action != null) {
             row.setFocusable(true);

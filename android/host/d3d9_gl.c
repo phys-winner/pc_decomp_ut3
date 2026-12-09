@@ -2,12 +2,182 @@
 #define _GNU_SOURCE
 #include "d3d9_internal.h"
 #include "d3d9_thread.inc"
+#include "rhi_vk_api.inc"
+#include "rhi_commands.h"
+#include "rhi_slice.inc"
+#undef void_postfx_draw
+#include "rhi_up.inc"
+#include "rhi_trace.inc"
 #include <time.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <math.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <ctype.h>
+#undef glShaderSource
+#undef glUseProgram
+#undef glDeleteProgram
+#undef glGetString
+
+const GLubyte *rhi_gl_get_string(GLenum name)
+{
+    const GLubyte *value = glGetString(name);
+    if (name != GL_RENDERER || !value) return value;
+    /* The existing binary-cache driver key hashes this string. Source adapters
+     * must change its namespace so old binaries cannot bypass the new reads. */
+    static char renderer[512];
+    snprintf(renderer, sizeof renderer, "%s [rhi-sampling-v1]", value);
+    return (const GLubyte *)renderer;
+}
+
+/* D3D mip bias has no GLES sampler parameter. Keep it in sampling expressions;
+ * explicit LOD/gradient/gather operations retain their original semantics.
+ * Vertex sRGB uses its own four-bit mask, independent of pixel RT-write bit 16. */
+static char *rhi_gl_sampling_source(const char *src, int vertex)
+{
+    size_t len = strlen(src);
+    char *body = malloc(len * 3 + 1024), *w = body;
+    if (!body) void_fatal("GLES sampling source exhausted host memory");
+    int bias_used = 0, srgb_used = 0;
+    for (const char *p = src; *p;) {
+        const char *q = p;
+        if (*p == 't' && (p == src || !(isalnum((unsigned char)p[-1]) || p[-1] == '_')))
+            while (isalnum((unsigned char)*q) || *q == '_') ++q;
+        unsigned slot = 0; int used = 0;
+        int read = q - p >= 7 && !strncmp(p, "texture", 7) && *q == '(' &&
+            sscanf(q + 1, vertex ? "vs_s%u%n" : "ps_s%u%n", &slot, &used) == 1 &&
+            slot < (vertex ? 4u : 16u) && q[used + 1] == ',';
+        char shadow[64];
+        if (read) {
+            snprintf(shadow, sizeof shadow, "sampler2DShadow %s_s%u;", vertex ? "vs" : "ps", slot);
+            read = !strstr(src, shadow) && !strstr(src, "samplerCubeShadow");
+        }
+        if (read) {
+            const char *e = q, *last_comma = NULL; unsigned commas = 0;
+            for (int depth = 0; *e; ++e) {
+                if (*e == '(') ++depth;
+                else if (*e == ')' && --depth == 0) break;
+                else if (*e == ',' && depth == 1) { ++commas; last_comma = e; }
+            }
+            int implicit = !vertex &&
+                ((q-p == 7 && !strncmp(p,"texture",7)) ||
+                 (q-p == 9 && (!strncmp(p,"texture2D",9) || !strncmp(p,"texture3D",9))) ||
+                 (q-p == 11 && (!strncmp(p,"textureCube",11) || !strncmp(p,"textureProj",11))) ||
+                 (q-p == 13 && !strncmp(p,"texture2DProj",13)));
+            int color_read = strncmp(p,"textureSize",11) && strncmp(p,"textureQuery",12);
+            if (*e == ')' && ((implicit && (commas == 1 || commas == 2)) || (vertex && color_read))) {
+                if (vertex) { w += sprintf(w, "rhi_vertex_srgb("); srgb_used = 1; }
+                const char *end = implicit && commas == 2 ? last_comma + 1 : e;
+                memcpy(w, p, (size_t)(end-p)); w += end-p;
+                if (implicit) {
+                    bias_used = 1;
+                    w += sprintf(w, commas == 1 ? ", vpMipBias[%u]" : "vpMipBias[%u] + (", slot);
+                    if (commas == 2) { memcpy(w,end,(size_t)(e-end)); w += e-end; *w++ = ')'; }
+                }
+                *w++ = ')';
+                if (vertex) w += sprintf(w, ", %u)", 1u << slot);
+                p = e + 1; continue;
+            }
+        }
+        *w++ = *p++;
+    }
+    *w = 0;
+    const char *helper =
+        "uniform highp int vpVertexSrgb;\n"
+        "vec4 rhi_vertex_srgb(vec4 c, highp int bit) {\n"
+        " if ((vpVertexSrgb & bit) == 0) return c;\n"
+        " return vec4(mix(pow((c.rgb + 0.055) / 1.055, vec3(2.4)), c.rgb / 12.92,\n"
+        " vec3(lessThanEqual(c.rgb, vec3(0.04045)))), c.a);\n}\n";
+    const char *at = body;
+    while (*at == '#' || !strncmp(at, "precision ", 10) || *at == '\n') {
+        const char *end = strchr(at, '\n'); if (!end) break; at = end + 1;
+    }
+    size_t head = (size_t)(at-body);
+    char *out = malloc(strlen(body) + strlen(helper) + 128);
+    if (!out) void_fatal("GLES sampling helper exhausted host memory");
+    memcpy(out, body, head); w = out + head;
+    if (bias_used) w += sprintf(w, "uniform highp float vpMipBias[20];\n");
+    if (srgb_used) { strcpy(w, helper); w += strlen(helper); }
+    strcpy(w, body + head); free(body); return out;
+}
+
+void rhi_gl_shader_source(GLuint shader, GLsizei count, const GLchar *const *strings, const GLint *lengths)
+{
+    size_t bytes = 0;
+    for (GLsizei i = 0; i < count; ++i) bytes += lengths && lengths[i] >= 0 ? (size_t)lengths[i] : strlen(strings[i]);
+    char *source = malloc(bytes + 1), *at = source;
+    if (!source) void_fatal("GLES shader source exhausted host memory");
+    for (GLsizei i = 0; i < count; ++i) {
+        size_t n = lengths && lengths[i] >= 0 ? (size_t)lengths[i] : strlen(strings[i]);
+        memcpy(at, strings[i], n); at += n;
+    }
+    *at = 0;
+    GLint type = 0; glGetShaderiv(shader, GL_SHADER_TYPE, &type);
+    char *patched = rhi_gl_sampling_source(source, type == GL_VERTEX_SHADER);
+    const GLchar *text = patched; glShaderSource(shader, 1, &text, NULL);
+    free(patched); free(source);
+}
+
+typedef struct rhi_gl_program {
+    struct rhi_gl_program *next;
+    GLuint gl;
+    GLint bias, vertex_srgb;
+    float last_bias[20];
+    uint32_t last_vertex_srgb;
+} rhi_gl_program;
+static rhi_gl_program *rhi_gl_programs, *rhi_gl_current;
+void rhi_gl_use_program(GLuint program)
+{
+    glUseProgram(program);
+    if (rhi_gl_current && rhi_gl_current->gl == program) return;
+    rhi_gl_current = NULL;
+    if (!program) return;
+    for (rhi_gl_program *p = rhi_gl_programs; p; p = p->next)
+        if (p->gl == program) { rhi_gl_current = p; return; }
+    rhi_gl_program *p = calloc(1, sizeof *p);
+    if (!p) void_fatal("GLES program metadata exhausted host memory");
+    p->gl = program; p->bias = glGetUniformLocation(program, "vpMipBias");
+    p->vertex_srgb = glGetUniformLocation(program, "vpVertexSrgb");
+    p->next = rhi_gl_programs; rhi_gl_programs = rhi_gl_current = p;
+}
+void rhi_gl_delete_program(GLuint program)
+{
+    for (rhi_gl_program **at = &rhi_gl_programs; *at; at = &(*at)->next) {
+        rhi_gl_program *p = *at;
+        if (p->gl != program) continue;
+        if (rhi_gl_current == p) rhi_gl_current = NULL;
+        *at = p->next; free(p); break;
+    }
+    glDeleteProgram(program);
+}
+
+static void rhi_gl_sampler_uniforms(d3d_device *d)
+{
+    rhi_gl_program *p = rhi_gl_current;
+    if (!p) return;
+    if (p->bias >= 0) {
+        float values[20];
+        for (unsigned i = 0; i < 20; ++i) {
+            uint32_t bits = d->st.ss[i][8];
+            memcpy(&values[i], &bits, 4);
+            if (bits == FOURCC('G','E','T','4') || !isfinite(values[i])) values[i] = 0;
+        }
+        if (memcmp(values, p->last_bias, sizeof values)) {
+            glUniform1fv(p->bias, 20, values); memcpy(p->last_bias, values, sizeof values);
+        }
+    }
+    if (p->vertex_srgb >= 0) {
+        uint32_t mask = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            const d3d_texture *t = d->st.textures[16+i];
+            uint32_t f = t ? t->format : 0;
+            if (d->st.ss[16+i][11] && (f == 21 || f == 22 || f == FOURCC('D','X','T','1') ||
+                f == FOURCC('D','X','T','3') || f == FOURCC('D','X','T','5'))) mask |= 1u << i;
+        }
+        if (mask != p->last_vertex_srgb) { glUniform1i(p->vertex_srgb, (GLint)mask); p->last_vertex_srgb = mask; }
+    }
+}
 
 static EGLDisplay egl_display = EGL_NO_DISPLAY;
 static EGLContext egl_context = EGL_NO_CONTEXT;
@@ -32,12 +202,19 @@ static attr_state attr_cache[16];
 static GLuint elem_buffer = FB_UNKNOWN;
 static int attr_cache_ready;
 static int raster_state_valid;
+/* Retirement precedes the state include; keep its invalidation hook here. */
+static void rhi_gles_retire_state(void);
+#define RHI_GLES_RETIRE_STATE() rhi_gles_retire_state()
 static uint64_t frame_deadline_ns, frame_period_ns;       /* the game's thread: frame limiter */
 /* Render thread -> game: a window surface to present into; the limiter starts over. */
 static _Atomic int surface_live, pace_restart;
+static int rhi_present_active;
+static void d3d_gl_present_legacy(d3d_device *);
+static void rhi_present_direct(d3d_device *);
+static void rhi_present_legacy_compare(d3d_device *);
+static void (*rhi_present_route)(d3d_device *) = d3d_gl_present_legacy;
 void d3d_rt_settle(void);
 void d3d_rt_mirror_frame(uint32_t frame);
-extern uint32_t d3d_constant_generation;
 
 /* Opt-in GPU render-span measurements; availability polling never stalls the pipeline. */
 #define GPU_PROFILE_QUERIES 8
@@ -165,17 +342,92 @@ static void follow_window(void)
     void_android_window_ack(serial);
 }
 
+static char gl_failure[200];   /* the first EGL step gl_init could not take, for the launcher's renderer failure */
+
+/* Read once per process, including context recreation. */
+static int gles_ring4 = -1;
+static void ring_switch_init(void)
+{
+    if (gles_ring4 >= 0) return;
+    gles_ring4 = 0;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/gles-ring4", void_data_dir());
+    FILE *file = fopen(path, "rb");
+    if (file) {
+        int value = fgetc(file);
+        fclose(file);
+        if (value == '1' || value == EOF) gles_ring4 = 1;
+    }
+    void_log("[gl] gles-ring4=%d", gles_ring4);
+}
+
+static int probe_full_clear, probe_clear_invalidate, probe_present_overwrite;
+static int probe_no_blit_error, probe_no_archive, probe_any;
+static uint64_t probe_full_clears, probe_invalidates, probe_present_skips;
+static int probe_read_switch(const char *name)
+{
+    char path[1100];
+    snprintf(path, sizeof path, "%s/%s", void_data_dir(), name);
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    int enabled = fgetc(file) == '1';
+    fclose(file);
+    return enabled;
+}
+static void probe_switch_init(void)
+{
+    static int initialized;
+    if (initialized) return;
+    initialized = 1;
+    probe_full_clear = probe_read_switch("gles-full-clear");
+    probe_clear_invalidate = probe_read_switch("gles-clear-invalidate");
+    probe_present_overwrite = probe_read_switch("gles-present-overwrite");
+    probe_no_blit_error = probe_read_switch("gles-no-blit-error");
+    probe_no_archive = probe_read_switch("gles-no-archive");
+    probe_any = probe_full_clear || probe_clear_invalidate || probe_present_overwrite ||
+        probe_no_blit_error || probe_no_archive;
+    void_log("[gl] probe switches: full-clear=%d clear-invalidate=%d present-overwrite=%d no-blit-error=%d no-archive=%d",
+        probe_full_clear, probe_clear_invalidate, probe_present_overwrite, probe_no_blit_error, probe_no_archive);
+}
+/* W82: process-wide opt-in, independent of the earlier clear probes. */
+static int depth_discard_mode;
+static uint64_t depth_discards;
+static void depth_discard_init(void)
+{
+    static int initialized;
+    if (initialized) return;
+    initialized = 1;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/gles-depth-discard", void_data_dir());
+    FILE *file = fopen(path, "rb");
+    int value = file ? fgetc(file) : EOF;
+    if (file) fclose(file);
+    depth_discard_mode = value == '1' ? 1 : value == '2' ? 2 : 0;
+    void_log("[gl] depth-discard switch: %s", depth_discard_mode == 1 ? "1" :
+        depth_discard_mode == 2 ? "2" : "off");
+}
+/* Shader creation can run on the game thread after GL initialization. */
+int d3d_gl_probe_no_archive(void) { return probe_no_archive; }
+
 static int gl_init(void)
 {
+    depth_discard_init();
+    ring_switch_init();
+    probe_switch_init();
     raster_state_valid = 0;
     if (egl_context != EGL_NO_CONTEXT) {
         if (!vao) { glGenVertexArrays(1, &vao); glBindVertexArray(vao); }
         return 1;
     }
     egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    if (!eglInitialize(egl_display, NULL, NULL)) { void_log("[gl] eglInitialize failed %04X", eglGetError()); return 0; }
     void *window = void_android_window_current(&egl_window_serial, 1);   /* NULL in the shell build */
     window_mode = window != NULL;
+    if (!eglInitialize(egl_display, NULL, NULL)) {
+        EGLint error = eglGetError();
+        void_log("[gl] eglInitialize failed %04X", error);
+        snprintf(gl_failure, sizeof gl_failure, "eglInitialize failed (EGL error 0x%04X)", error);
+        return 0;
+    }
     const EGLint attrs[] = {
         EGL_SURFACE_TYPE, window_mode ? EGL_WINDOW_BIT | EGL_PBUFFER_BIT : EGL_PBUFFER_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT_KHR,
@@ -183,11 +435,20 @@ static int gl_init(void)
         EGL_DEPTH_SIZE, 0, EGL_STENCIL_SIZE, 0, EGL_NONE };
     EGLConfig config;
     EGLint n = 0;
-    if (!eglChooseConfig(egl_display, attrs, &config, 1, &n) || !n) { void_log("[gl] no EGL config"); return 0; }
+    if (!eglChooseConfig(egl_display, attrs, &config, 1, &n) || !n) {
+        void_log("[gl] no EGL config");
+        snprintf(gl_failure, sizeof gl_failure, "no RGBA8888 OpenGL ES 3 config (eglChooseConfig)");
+        return 0;
+    }
     egl_config = config;
     const EGLint ctx_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_CONTEXT_MINOR_VERSION_KHR, 2, EGL_NONE };
     egl_context = eglCreateContext(egl_display, config, EGL_NO_CONTEXT, ctx_attrs);
-    if (egl_context == EGL_NO_CONTEXT) { void_log("[gl] eglCreateContext failed %04X", eglGetError()); return 0; }
+    if (egl_context == EGL_NO_CONTEXT) {
+        EGLint error = eglGetError();
+        void_log("[gl] eglCreateContext failed %04X", error);
+        snprintf(gl_failure, sizeof gl_failure, "eglCreateContext for OpenGL ES 3.2 failed (EGL error 0x%04X)", error);
+        return 0;
+    }
     const EGLint pb[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
     if (window_mode) {
         egl_surface = eglCreateWindowSurface(egl_display, config, (EGLNativeWindowType)window, NULL);
@@ -196,7 +457,10 @@ static int gl_init(void)
         egl_surface = eglCreatePbufferSurface(egl_display, config, pb);
     }
     if (egl_surface == EGL_NO_SURFACE || !eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context)) {
-        void_log("[gl] EGL surface/current failed %04X", eglGetError());
+        EGLint error = eglGetError();
+        void_log("[gl] EGL surface/current failed %04X", error);
+        snprintf(gl_failure, sizeof gl_failure, "%s failed (EGL error 0x%04X)",
+            egl_surface == EGL_NO_SURFACE ? "eglCreateWindowSurface" : "eglMakeCurrent", error);
         return 0;
     }
     if (window_mode) eglSwapInterval(egl_display, egl_swap_interval);
@@ -226,7 +490,19 @@ static int gl_init(void)
     return 1;
 }
 
-static void run_gl_init(void *ok) { *(int *)ok = gl_init(); }
+/* The renderer the launcher chose, only that one (its renderer failure policy, rhi_vk_api.inc): Vulkan that
+ * cannot start ends the game in d3d_vk_try; OpenGL ES that cannot start in the app ends it here, with the first
+ * EGL step that failed (gl_failure). */
+static void run_gl_init(void *ok)
+{
+    if (ut3_renderer_qa_start) ut3_renderer_qa_start();
+    *(int *)ok = d3d_vk_try() || gl_init();
+    if (!*(int *)ok && window_mode && ut3_renderer_failed) {
+        char reason[260];
+        snprintf(reason, sizeof reason, "OpenGL ES: %s", gl_failure[0] ? gl_failure : "the renderer could not start (ut3.log says why)");
+        ut3_renderer_failed(reason, 0);
+    }
+}
 
 /* The game's thread: the render thread (d3d9_thread.c) creates the context and
  * owns it from here on. */
@@ -249,6 +525,7 @@ int d3d_gl_init(void)
 static void run_present_interval(void *args)
 {
     egl_swap_interval = *(const int *)args;
+    if (d3d_vk_active) { d3d_vk_interval(egl_swap_interval); return; }
     if (window_mode && egl_surface != EGL_NO_SURFACE && !eglSwapInterval(egl_display, egl_swap_interval))
         void_log("[gl] swap interval %d rejected: %04X", egl_swap_interval, eglGetError());
     void_log("[gl] frame limit %.0f, EGL swap interval %d", frame_limit, egl_swap_interval);
@@ -263,12 +540,46 @@ void d3d_gl_set_present_interval(uint32_t interval)
 
 /* The GL error state, for checks made on the game's thread. */
 GLenum d3d_gl_error(void);
-static void run_gl_error(void *out) { *(GLenum *)out = glGetError(); }
+static void run_gl_error(void *out) { *(GLenum *)out = d3d_vk_active ? GL_NO_ERROR : glGetError(); }
 GLenum d3d_gl_error(void)
 {
     GLenum e = GL_NO_ERROR;
     d3d_rt_sync(run_gl_error, &e);
     return e;
+}
+
+/* Keep literal hook VAs in a .c TU: build_android.py scans these registrations
+ * when selecting the lifted full-register ABI. Invoked at native RHI startup,
+ * before trace installs its wrappers; mode zero installs none of these. */
+void rhi_target_install(void)
+{
+    rhi_target_configure(rhi_target_mode());
+    void_dispatch_add(0x01594550u, rhi_target_create2d);
+    void_dispatch_add(0x01594A10u, rhi_target_createcube);
+    void_dispatch_add(0x0158BBD0u, rhi_target_destroy);
+    void_dispatch_add(0x0158D450u, rhi_target_addref);
+    void_dispatch_add(0x0158D470u, rhi_target_release);
+    void_dispatch_add(0x0158D4A0u, rhi_target_refcount);
+    void_dispatch_add(0x01597250u, rhi_target_clear);
+    const char *copy_draw=getenv("UT3_RHI_COPY_DRAW");
+    rhi_copy_draw_enabled=copy_draw && !strcmp(copy_draw,"1");
+    void_dispatch_add(0x015954C0u, rhi_copy_to);
+    void_dispatch_add(0x01594D40u, rhi_copy_read);
+}
+
+void rhi_viewport_install(int mode)
+{
+    rhi_present_active = mode != 0;
+    rhi_present_route = mode == 1 ? rhi_present_direct : mode == 2 ? rhi_present_legacy_compare : d3d_gl_present_legacy;
+    if (!mode) return;
+    void_dispatch_add(0x015961E0u, rhi_viewport_create);
+    void_dispatch_add(0x01595D20u, rhi_viewport_resize);
+    void_dispatch_add(0x015960A0u, rhi_viewport_destroy);
+    void_dispatch_add(0x015962D0u, rhi_viewport_begin);
+    void_dispatch_add(0x01596460u, rhi_viewport_end);
+    void_dispatch_add(0x01595FD0u, rhi_viewport_backbuffer);
+    void_dispatch_add(0x01595D80u, rhi_viewport_tick);
+    void_dispatch_add(0x015972D0u, rhi_viewport_memory);
 }
 
 /* ------------------------------------------------------------- targets */
@@ -302,6 +613,14 @@ static GLenum depth_attachment(const d3d_surface *s)
 static uint32_t trace_frame = 0xFFFFFFFFu;
 static unsigned trace_seq;
 static d3d_surface *trace_rt;
+void d3d_gl_forget_surface(d3d_surface *s)
+{
+    /* Ordered retirement runs while this pointer still names a live object. */
+    if (trace_rt == s) trace_rt = NULL;
+#ifdef RHI_GLES_RETIRE_STATE
+    RHI_GLES_RETIRE_STATE();
+#endif
+}
 
 static int tracing(d3d_device *d) { return d->frame == trace_frame; }
 #define RDEV d3d_rt_device()   /* the render thread's device */
@@ -414,6 +733,35 @@ static int same_attachment(fb_attachment a, fb_attachment b)
     return a.tex == b.tex && a.target == b.target && a.level == b.level && a.layer == b.layer;
 }
 
+/* No scene-depth lifetime is implied by SetRenderTarget or CopyToResolveTarget:
+ * either image may be rebound/read later. Mode 2 therefore currently has only
+ * the same proven automatic-depth lifetime as mode 1. Never create an image
+ * merely to test its identity. Ordered present has drained preceding reads and
+ * resolves; only a successful swap ends this lifetime. Texture-backed depth is
+ * deliberately excluded, even if a future caller aliases auto_depth to it. */
+static int depth_discard_count(d3d_device *dev, const RhiPresentRecord *record, int presented)
+{
+    if (!depth_discard_mode || !presented || !fbo || d3d_vk_active) return 0;
+    d3d_surface *s = record ? record->auto_depth : dev->auto_depth;
+    int discard = record ? record->discard_depth : !!(dev->pp[11] & 2u);
+    if (!discard || (record ? !!record->scene_open : !!dev->in_scene) || !s ||
+        s != dev->auto_depth || s->container || s->locked || !s->fmt || !s->fmt->depth ||
+        !s->gl || s->gl == FB_UNKNOWN || s->level || s->face) return 0;
+    if (fb_depth_point != (s->fmt->stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT)) return 0;
+    fb_attachment automatic = {s->gl, GL_TEXTURE_2D, 0, 0};
+    if (!same_attachment(automatic, fb_depth)) return 0;
+    return s->fmt->stencil ? 2 : 1;
+}
+static void depth_discard_present(d3d_device *dev, const RhiPresentRecord *record, int presented)
+{
+    int count = depth_discard_count(dev, record, presented);
+    if (!count) return;
+    const GLenum aspects[2] = {GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT};
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+    glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, count, aspects);
+    ++depth_discards;
+}
+
 static void put_attachment(GLenum point, fb_attachment a)
 {
     if (!a.tex) glFramebufferTexture2D(GL_FRAMEBUFFER, point, GL_TEXTURE_2D, 0, 0);
@@ -424,8 +772,14 @@ static void put_attachment(GLenum point, fb_attachment a)
 void d3d_gl_forget_texture(GLuint tex)
 {
     for (int i = 0; i < 32; ++i) if (unit_tex[i] == tex) unit_tex[i] = 0;   /* deletion unbinds it everywhere */
-    for (int i = 0; i < 4; ++i) if (fb_color[i].tex == tex) fb_color[i].tex = FB_UNKNOWN;
-    if (fb_depth.tex == tex) { fb_depth.tex = FB_UNKNOWN; fb_depth_point = FB_UNKNOWN; }
+    for (int i = 0; i < 4; ++i) if (fb_color[i].tex == tex) {
+        fb_color[i].tex = FB_UNKNOWN;
+        d3d_rt_device()->fbo_dirty = 1;
+    }
+    if (fb_depth.tex == tex) {
+        fb_depth.tex = FB_UNKNOWN; fb_depth_point = FB_UNKNOWN;
+        d3d_rt_device()->fbo_dirty = 1;
+    }
 }
 
 static d3d_surface *ui_surface(d3d_device *d, d3d_surface *surface)
@@ -444,9 +798,10 @@ static void ui_scissor(d3d_device *d, int x, int y, int w, int h)
     glScissor(x, y, w, h);
 }
 
-void d3d_gl_bind_targets(d3d_device *dev)
+static void rhi_gl_bind_targets_legacy(d3d_device *dev)
 {
-    if (!fbo) glGenFramebuffers(1, &fbo);
+    if (d3d_vk_active) return;
+    if (!fbo) { glGenFramebuffers(1, &fbo); dev->fbo_dirty = 1; }
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     if (!dev->fbo_dirty) return;
     if (tracing(dev) && trace_rt != dev->rt[0]) {
@@ -516,6 +871,24 @@ void d3d_gl_bind_targets(d3d_device *dev)
     dev->fbo_dirty = 0;
 }
 
+/* Selected once at startup, and in queue order for the optional QA flip.
+ * The legacy body has no native-mode reads or trace-counter dispatch. */
+static void rhi_gl_bind_targets_native(d3d_device *d)
+{
+    if (fbo && !d->fbo_dirty) return;
+    rhi_gl_bind_targets_legacy(d);
+}
+static void (*rhi_bind_targets)(d3d_device *) = rhi_gl_bind_targets_legacy;
+static void (*rhi_bind_targets_untraced)(d3d_device *) = rhi_gl_bind_targets_legacy;
+static void rhi_gl_bind_targets_traced(d3d_device *d)
+{
+    if (!d3d_vk_active)
+        rhi_target_count(rhi_bind_targets_untraced == rhi_gl_bind_targets_native && fbo && !d->fbo_dirty ?
+            RHI_TARGET_FBO_SKIP : RHI_TARGET_FBO_BIND);
+    rhi_bind_targets_untraced(d);
+}
+void d3d_gl_bind_targets(d3d_device *d) { rhi_bind_targets(d); }
+
 /* --------------------------------------------------------------- state */
 static GLenum compare(uint32_t f)
 {
@@ -562,104 +935,15 @@ static GLenum stencil_op(uint32_t op)
 
 static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 
-typedef struct {
-    uint32_t rs[33], viewport[4], scissor[4];
-    float range[2];
-    uint32_t depth[3];
-} raster_state_key;
-static raster_state_key raster_state_held;
-
-void d3d_gl_apply_state(d3d_device *d)
-{
-    const uint32_t *rs = d->st.rs;
-    raster_state_key key = {
-        { rs[7], rs[23], rs[14], rs[27], rs[19], rs[20], rs[171], rs[206], rs[207], rs[208], rs[209], rs[193],
-          rs[22], rs[52], rs[56], rs[57], rs[58], rs[53], rs[54], rs[55], rs[185], rs[189], rs[186], rs[187],
-          rs[188], rs[59], rs[168], rs[190], rs[191], rs[192], rs[174], rs[195], rs[175] },
-        {0}, {0}, {0},
-        { d->ds != NULL, d->ds && d->ds->fmt && d->ds->fmt->stencil,
-          d->ds && d->ds->fmt && d->ds->fmt->bits == 16 }
-    };
-    ui_rect(d, d->st.viewport, key.viewport);
-    ui_rect(d, d->st.scissor, key.scissor);
-    memcpy(key.range, d->st.viewport_z, sizeof key.range);
-    if (raster_state_valid && !memcmp(&key, &raster_state_held, sizeof key)) return;
-    raster_state_held = key;
-    raster_state_valid = 1;
-    /* Depth */
-    if (rs[7] && d->ds) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    glDepthFunc(compare(rs[23]));
-    glDepthMask(rs[14] ? GL_TRUE : GL_FALSE);
-    /* Blend */
-    if (rs[27]) {
-        glEnable(GL_BLEND);
-        uint32_t src = rs[19], dst = rs[20];
-        if (src == 12) { src = 5; dst = 6; } else if (src == 13) { src = 6; dst = 5; }
-        uint32_t asrc = src, adst = dst, aop = rs[171];
-        if (rs[206]) {
-            asrc = rs[207]; adst = rs[208]; aop = rs[209];
-            if (asrc == 12) { asrc = 5; adst = 6; } else if (asrc == 13) { asrc = 6; adst = 5; }
-        }
-        glBlendFuncSeparate(blend_factor(src, 0), blend_factor(dst, 0), blend_factor(asrc, 1), blend_factor(adst, 1));
-        glBlendEquationSeparate(blend_op(rs[171]), blend_op(aop));
-        uint32_t bf = rs[193];
-        glBlendColor(((bf >> 16) & 255) / 255.0f, ((bf >> 8) & 255) / 255.0f, (bf & 255) / 255.0f, (bf >> 24) / 255.0f);
-    } else {
-        glDisable(GL_BLEND);
-    }
-    /* Cull: D3D clockwise is GL counter-clockwise in the flipped targets. */
-    glFrontFace(GL_CCW);
-    if (rs[22] == 1) glDisable(GL_CULL_FACE);
-    else { glEnable(GL_CULL_FACE); glCullFace(rs[22] == 2 ? GL_FRONT : GL_BACK); }
-    /* Stencil */
-    if (rs[52] && d->ds && d->ds->fmt && d->ds->fmt->stencil) {
-        glEnable(GL_STENCIL_TEST);
-        glStencilFuncSeparate(GL_FRONT, compare(rs[56]), (GLint)rs[57], rs[58]);
-        glStencilOpSeparate(GL_FRONT, stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
-        if (rs[185]) {
-            glStencilFuncSeparate(GL_BACK, compare(rs[189]), (GLint)rs[57], rs[58]);
-            glStencilOpSeparate(GL_BACK, stencil_op(rs[186]), stencil_op(rs[187]), stencil_op(rs[188]));
-        } else {
-            glStencilFuncSeparate(GL_BACK, compare(rs[56]), (GLint)rs[57], rs[58]);
-            glStencilOpSeparate(GL_BACK, stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
-        }
-        glStencilMask(rs[59]);
-    } else {
-        glDisable(GL_STENCIL_TEST);
-    }
-    /* Colour write masks */
-    static const int mask_state[4] = { 168, 190, 191, 192 };
-    for (int i = 0; i < 4; ++i) {
-        uint32_t m = rs[mask_state[i]];
-        glColorMaski((GLuint)i, (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0);
-    }
-    /* Scissor */
-    if (rs[174]) {
-        glEnable(GL_SCISSOR_TEST);
-        ui_scissor(d, (int)d->st.scissor[0], (int)d->st.scissor[1], (int)d->st.scissor[2], (int)d->st.scissor[3]);
-    } else {
-        glDisable(GL_SCISSOR_TEST);
-    }
-    /* Depth bias */
-    float bias = u2f(rs[195]), slope = u2f(rs[175]);
-    if (bias != 0.0f || slope != 0.0f) {
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        float scale = (d->ds && d->ds->fmt && d->ds->fmt->bits == 16) ? 65535.0f : 16777215.0f;
-        glPolygonOffset(slope, bias * scale);
-    } else {
-        glDisable(GL_POLYGON_OFFSET_FILL);
-    }
-    /* Viewport */
-    uint32_t viewport[4];
-    ui_rect(d, d->st.viewport, viewport);
-    glViewport((GLint)viewport[0], (GLint)viewport[1], (GLsizei)viewport[2], (GLsizei)viewport[3]);
-    glDepthRangef(d->st.viewport_z[0], d->st.viewport_z[1]);
-}
+#define RHI_GLES_STATE_IMPL
+#include "rhi_gles_draw.inc"
+#undef RHI_GLES_STATE_IMPL
 
 /* ------------------------------------------------------------- samplers */
 typedef struct { uint32_t key[9]; GLuint sampler; } sampler_entry;
 static sampler_entry sampler_cache[512];
 static int sampler_count;
+static unsigned sampler_evict;
 
 static GLenum address(uint32_t a)
 {
@@ -698,10 +982,26 @@ static GLuint sampler_for(const uint32_t *ss, int no_filter, uint32_t levels, ui
     if (aniso > 16.0f) aniso = 16.0f;
     glSamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso);
     glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, (float)key[8]);
-    if (sampler_count < 512) {
-        memcpy(sampler_cache[sampler_count].key, key, sizeof key);
-        sampler_cache[sampler_count++].sampler = s;
+    unsigned at;
+    if (sampler_count < 512) at = (unsigned)sampler_count++;
+    else {
+        /* Never invalidate a unit already prepared earlier in this draw.
+         * At most 32 entries can be bound, so an unbound victim always exists. */
+        for (;;) {
+            at = sampler_evict++ % 512;
+            unsigned unit = 0;
+            while (unit < 32 && unit_sampler[unit] != sampler_cache[at].sampler) ++unit;
+            if (unit == 32) break;
+        }
     }
+    GLuint old = sampler_cache[at].sampler;
+    if (old) {
+        glDeleteSamplers(1, &old);
+        for (unsigned unit = 0; unit < 32; ++unit)
+            if (unit_sampler[unit] == old) unit_sampler[unit] = 0;
+    }
+    memcpy(sampler_cache[at].key, key, sizeof key);
+    sampler_cache[at].sampler = s;
     return s;
 }
 
@@ -733,13 +1033,24 @@ static void bind_texture(d3d_device *d, int slot, GLuint unit)
             activate_unit(unit);
             glBindTexture(GL_TEXTURE_2D, 0);
             glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+            glBindTexture(GL_TEXTURE_3D, 0);
             unit_tex[unit] = 0;
+            unit_target[unit] = 0;
         }
         return;
+    }
+    /* A logically unbound depth attachment may be retained across passes.
+     * Sampling it would still be framebuffer feedback, even with Z disabled. */
+    if (!d->ds && fb_depth.tex == t->gl && fb_depth_point && fb_depth_point != FB_UNKNOWN) {
+        put_attachment(fb_depth_point, (fb_attachment){0, GL_TEXTURE_2D, 0, 0});
+        fb_depth = (fb_attachment){0, GL_TEXTURE_2D, 0, 0};
+        fb_depth_point = 0;
+        fb_depth_w = fb_depth_h = 0;
     }
     if (t->mips_dirty) d3d_generate_mips(t);
     if (unit_tex[unit] != t->gl || unit_target[unit] != t->target) {
         activate_unit(unit);
+        if (unit_tex[unit] && unit_target[unit] != t->target) glBindTexture(unit_target[unit], 0);
         glBindTexture(t->target, t->gl);
         unit_tex[unit] = t->gl;
         unit_target[unit] = t->target;
@@ -862,7 +1173,7 @@ void d3d_buffer_flush_range(d3d_buffer *b, uint32_t lo, uint32_t hi);
 
 /* Bound the bytes the GPU actually fetches, not the pooled allocator's whole
  * Lock(0, 0). Reuse a scanned index range until its next writable lock. */
-static int draw_vertex_bounds(d3d_buffer *ib, const void *up_indices, int up_i32,
+int draw_vertex_bounds(d3d_buffer *ib, const void *up_indices, int up_i32,
     uint32_t start, uint32_t count, int indexed, uint32_t base, uint32_t start_index,
     uint32_t *first, uint32_t *last)
 {
@@ -906,29 +1217,30 @@ static int draw_vertex_bounds(d3d_buffer *ib, const void *up_indices, int up_i32
     *first = (uint32_t)low; *last = (uint32_t)high; return 1;
 }
 
-static void buffer_flush_vertices(d3d_buffer *b, uint64_t offset, uint32_t stride,
+void buffer_flush_vertices(d3d_buffer *b, uint64_t offset, uint32_t stride,
     uint32_t bytes, uint32_t first, uint32_t last, int bounded)
 {
+    /* D3D zero stride repeats the element at the stream offset, independently
+     * of vertex/index bounds. Both backends share these upload bounds. */
+    if (!stride) { first = last = 0; bounded = 1; }
     if (!bounded || offset >= b->size) { d3d_buffer_flush(b); return; }
-    /* GL interprets zero stride as tightly packed attributes. */
-    if (!stride) stride = bytes;
     uint64_t lo = offset + (uint64_t)first * stride;
     uint64_t hi = offset + (uint64_t)last * stride + bytes;
     if (hi > b->size || lo >= hi) d3d_buffer_flush(b);
     else d3d_buffer_flush_range(b, (uint32_t)lo, (uint32_t)hi);
 }
 
-static int draw_stream_range(uint32_t buffer_size, uint32_t stream_offset, uint32_t stride,
+int draw_stream_range(uint32_t buffer_size, uint32_t stream_offset, uint32_t stride,
     uint32_t attr_end, uint32_t first, uint32_t last, uint32_t *out_lo, uint32_t *out_bytes)
 {
-    if (!stride || !attr_end || first > last) return 0;
+    if (!attr_end || first > last) return 0;
     uint64_t lo = (uint64_t)stream_offset + (uint64_t)first * stride;
     uint64_t hi = (uint64_t)stream_offset + (uint64_t)last * stride + attr_end;
     if (hi > buffer_size || lo >= hi) return 0;
     *out_lo = (uint32_t)lo; *out_bytes = (uint32_t)(hi - lo); return 1;
 }
 
-static int draw_rebase(uint32_t base, uint32_t first, int indexed, int32_t *out_base)
+int draw_rebase(uint32_t base, uint32_t first, int indexed, int32_t *out_base)
 {
     int64_t value = indexed ? (int64_t)(int32_t)base - first : 0;
     if (value < INT32_MIN || value > INT32_MAX) return 0;
@@ -967,12 +1279,15 @@ static GLuint stream_vbos[16];
  * fence of the frame that last wrote it. A fresh glBufferData store per draw
  * cost an allocation and the driver's own copy ~430 times a frame. A frame
  * that outgrows its segment uploads the rest the old way. */
-#define RING_SEGMENTS 3u
+#define RING_SEGMENTS (gles_ring4 == 1 ? 4u : 3u)
+#define RING_MAX_SEGMENTS 4u
 #define RING_SEGMENT_BYTES (16u << 20)
 static GLuint ring_buffer;
 static uint8_t *ring_map;
 static uint32_t ring_segment, ring_used;
-static GLsync ring_fence[RING_SEGMENTS];
+static GLsync ring_fence[RING_MAX_SEGMENTS];
+static unsigned char ring_fence_flushed[RING_MAX_SEGMENTS];
+static uint64_t ring_overflows, ring_overflow_log_ns;
 static int ring_state;                   /* 0 untried, 1 mapped, -1 unavailable */
 static uint32_t stream_ring[16];         /* this draw's ring offset per stream, or UINT32_MAX */
 static uint32_t sparse_ring_at;          /* ring offset of this draw's sparse gather, or UINT32_MAX */
@@ -1008,7 +1323,7 @@ static uint8_t *ring_alloc(uint32_t bytes, uint32_t *offset)
 {
     if (!bytes || !ring_ready()) return NULL;
     uint32_t at = (ring_used + 15u) & ~15u;
-    if ((uint64_t)at + bytes > RING_SEGMENT_BYTES) return NULL;
+    if ((uint64_t)at + bytes > RING_SEGMENT_BYTES) { ++ring_overflows; return NULL; }
     ring_used = at + bytes;
     *offset = ring_segment * RING_SEGMENT_BYTES + at;
     return ring_map + *offset;
@@ -1016,17 +1331,27 @@ static uint8_t *ring_alloc(uint32_t bytes, uint32_t *offset)
 
 /* After a frame's last draw: fence its segment, move to the next one and wait
  * for the GPU to finish the frame that used it RING_SEGMENTS frames ago. */
+extern void d3d_gles_query_flushed(void);
 static void ring_frame_end(void)
 {
     if (ring_state <= 0) return;
+    uint64_t now = void_perf_now_ns();
+    if (!ring_overflow_log_ns) ring_overflow_log_ns = now;
+    if (now - ring_overflow_log_ns >= UINT64_C(10000000000)) {
+        void_log("[gl] streaming ring: overflow fallbacks=%llu in interval",
+            (unsigned long long)ring_overflows);
+        ring_overflows = 0;
+        ring_overflow_log_ns = now;
+    }
     if (ring_fence[ring_segment]) glDeleteSync(ring_fence[ring_segment]);
     ring_fence[ring_segment] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    ring_fence_flushed[ring_segment] = 0;
     ring_segment = (ring_segment + 1u) % RING_SEGMENTS;
     ring_used = 0;
     GLsync fence = ring_fence[ring_segment];
     if (!fence) return;
     for (int waits = 0;; ++waits) {
-        GLenum result = glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        GLenum result = glClientWaitSync(fence, gles_ring4 == 1 && (ring_fence_flushed[ring_segment] || waits > 0) ? 0 : GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
         if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED) break;
         if (result == GL_WAIT_FAILED) { void_log("[gl] streaming ring fence wait failed %04X", glGetError()); break; }
         if (waits < 3) void_log("[gl] streaming ring: GPU still on segment %u after %d s", ring_segment, waits + 1);
@@ -1037,7 +1362,7 @@ static void ring_frame_end(void)
 
 static void ring_release(void)
 {
-    for (unsigned i = 0; i < RING_SEGMENTS; ++i)
+    for (unsigned i = 0; i < RING_MAX_SEGMENTS; ++i)
         if (ring_fence[i]) { glDeleteSync(ring_fence[i]); ring_fence[i] = 0; }
     if (ring_buffer) {
         glBindBuffer(GL_COPY_WRITE_BUFFER, ring_buffer);
@@ -1047,6 +1372,7 @@ static void ring_release(void)
     ring_buffer = 0;
     ring_map = NULL;
     ring_state = 0;
+    memset(ring_fence_flushed, 0, sizeof ring_fence_flushed);
     ring_segment = ring_used = 0;
 }
 
@@ -1197,27 +1523,27 @@ static int draw_sparse_gather(d3d_buffer *b, uint32_t offset, uint32_t stride, u
     return 1;
 }
 
-static uint32_t draw_sparse_prepare(d3d_device *d, uint32_t start_index, uint32_t count, uint32_t base,
+static uint32_t draw_sparse_prepare(const RhiGlesResources *v, uint32_t start_index, uint32_t count, uint32_t base,
     uint32_t first, uint32_t last, uint32_t instances, const uint32_t ends[16], const uint32_t ranges[16],
     uint32_t bytes[16], uint32_t offsets[16])
 {
     if (!count || count > SPARSE_MAX_INDICES || (uint64_t)last - first + 1u <= (uint64_t)count * 2u) return 0;
     uint64_t old_bytes = 0, estimate = (uint64_t)count * 4u;
     for (unsigned stream = 0; stream < 16; ++stream) if (ends[stream]) {
-        if (instances && (d->st.stream_freq[stream] & 0x80000000u)) continue;
-        d3d_buffer *b = (d3d_buffer *)d->st.streams[stream];
-        uint32_t stride = d->st.stream_stride[stream];
+        if (instances && (v->frequencies[stream] & 0x80000000u)) continue;
+        d3d_buffer *b = (d3d_buffer *)v->streams[stream];
+        uint32_t stride = v->strides[stream];
         if (!b || !stride || stride > INT32_MAX || ends[stream] > stride) return 0;
         estimate += (uint64_t)(count - 1u) * stride + ends[stream];
         if (b->dirty_pages) old_bytes += ranges[stream];
     }
     if (old_bytes <= estimate * 2u || estimate > SPARSE_MAX_BYTES) return 0;
     uint32_t unique;
-    if (!draw_sparse_indices((d3d_buffer *)d->st.indices, start_index, count, base, first, last, &unique)) return 0;
+    if (!draw_sparse_indices((d3d_buffer *)v->indices, start_index, count, base, first, last, &unique)) return 0;
     uint64_t total = 0;
     for (unsigned stream = 0; stream < 16; ++stream) if (ends[stream]) {
-        if (instances && (d->st.stream_freq[stream] & 0x80000000u)) continue;
-        uint64_t length = (uint64_t)(unique - 1u) * d->st.stream_stride[stream] + ends[stream];
+        if (instances && (v->frequencies[stream] & 0x80000000u)) continue;
+        uint64_t length = (uint64_t)(unique - 1u) * v->strides[stream] + ends[stream];
         total = (total + 15u) & ~(uint64_t)15u;      /* each stream's attributes stay aligned in the ring */
         if (total + length > SPARSE_MAX_BYTES) return 0;
         offsets[stream] = (uint32_t)total; bytes[stream] = (uint32_t)length; total += length;
@@ -1240,8 +1566,8 @@ static uint32_t draw_sparse_prepare(d3d_device *d, uint32_t start_index, uint32_
     }
     /* Finish every gather before GL changes, so allocation/range failure is a clean fallback. */
     for (unsigned stream = 0; stream < 16; ++stream) if (bytes[stream])
-        if (!draw_sparse_gather((d3d_buffer *)d->st.streams[stream], d->st.stream_offset[stream],
-                d->st.stream_stride[stream], ends[stream], unique, dest + offsets[stream], bytes[stream])) return 0;
+        if (!draw_sparse_gather((d3d_buffer *)v->streams[stream], v->offsets[stream],
+                v->strides[stream], ends[stream], unique, dest + offsets[stream], bytes[stream])) return 0;
     ++vb_sparse_calls; vb_sparse_saved += old_bytes - total;
     return unique;
 }
@@ -1270,423 +1596,149 @@ static GLenum gl_mode(uint32_t p)
 
 static uint64_t swap_ns;      /* time in eglSwapBuffers: vsync and the GPU catching up */
 
-/* Bytes of a DrawPrimitiveUP/DrawIndexedPrimitiveUP vertex array the draw reads:
- * an indexed draw reads up to its largest index, which need not be count - 1. */
-static uint32_t up_draw_vertex_bytes(uint32_t vertex_count, int indexed, const void *up_indices, int up_index32,
-    uint32_t up_stride)
-{
-    uint32_t vertices = vertex_count;
-    if (indexed && up_indices) {
-        uint32_t max = 0;
-        for (uint32_t i = 0; i < vertex_count; ++i) {
-            uint32_t v = up_index32 ? ((const uint32_t *)up_indices)[i] : ((const uint16_t *)up_indices)[i];
-            if (v > max) max = v;
-        }
-        vertices = max + 1;
-    }
-    return vertices * up_stride;
-}
+static void draw_compare_result(uint64_t have, uint64_t want);
+#define RHI_GLES_DRAW_IMPL
+#include "rhi_gles_draw.inc"
+#undef RHI_GLES_DRAW_IMPL
 
-/* up_vertex_bytes: the size of up_vertices when the caller has it (the game's
- * thread measured it to copy the data into the record), 0 to measure it here. */
+/* Legacy and UP submissions retain their original explicit element count. */
 static int gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count,
     uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index,
     const void *up_vertices, uint32_t up_stride, uint32_t up_vertex_bytes, const void *up_indices, int up_index32)
 {
-    (void)prim_count; (void)min_index;
-    ++draw_calls;
-    d3d_shader *vs = (d3d_shader *)d->st.vs, *ps = (d3d_shader *)d->st.ps;
-    /* POSITIONT vertices are already transformed: D3D9 runs no vertex shader
-     * for them (Wine: use_vs() is false for a position_transformed
-     * declaration), only the fixed-function pass-through. */
-    if (vs) {
-        d3d_decl *decl = (d3d_decl *)d->st.decl;
-        for (int i = 0; decl && i < decl->count; ++i)
-            if (decl->elements[i].usage == 9 && decl->elements[i].usage_index == 0 && decl->elements[i].type < 17) {
-                vs = NULL;
-                break;
-            }
+    if (d3d_vk_active) {
+        if (up_vertices && vertex_count && !up_vertex_bytes) return 0;
+        return d3d_vk_draw(d, primitive, start_vertex, vertex_count, indexed, (int32_t)base_vertex, start_index,
+            up_vertices, up_stride, up_vertex_bytes, up_indices, up_index32);
     }
-    d3d_gl_bind_targets(d);
-    d3d_gl_apply_state(d);
-    int attr_count;
-    const int *attr_usage, *attr_index, *ps_types, *vs_types;
-    uint32_t ps_samplers, vs_samplers;
-    /* No shaders: the generated fixed-function pipeline. One shader: the
-     * other half is generated inside d3d_shader_bind2. */
-    if (!vs && !ps) {
-        static int ff_usage[16], ff_index[16];
-        if (!d3d_ff_bind(d, &attr_count, ff_usage, ff_index, &ps_samplers)) return 0;
-        attr_usage = ff_usage;
-        attr_index = ff_index;
-        vs_samplers = 0;
-    } else {
-        if (!d3d_shader_bind2(d, vs, ps, bgra_of, &attr_count, &attr_usage, &attr_index, &ps_samplers, &vs_samplers,
-                              &ps_types, &vs_types))
-            return 0;
-        float hx = d->st.viewport[2] ? 1.0f / (float)d->st.viewport[2] : 0.0f;
-        float hy = d->st.viewport[3] ? 1.0f / (float)d->st.viewport[3] : 0.0f;
-        int alpha_func = d->st.rs[15] ? (int)d->st.rs[25] : 8;
-        d3d_shader_upload(d, hx, hy, alpha_func, (float)(d->st.rs[24] & 0xFF), ps ? srgb_mask(d, ps_samplers) : 0);
+    if (!prim_count || !vertex_count) {
+        if (__builtin_expect(rhi_gles_compare_pending, 0)) rhi_gles_compare_skip(RHI_GLES_SKIP_EMPTY);
+        return 1;
     }
-    for (int s = 0; s < 16; ++s) if (ps_samplers & (1u << s)) bind_texture(d, s, (GLuint)s);
-    for (int s = 0; s < 4; ++s) if (vs_samplers & (1u << s)) bind_texture(d, 16 + s, (GLuint)(16 + s));
-    if (depth_trace_remaining) depth_trace_draw(d, ps_samplers, vs_samplers, shader_tag(vs), shader_tag(ps));
-    /* UP data */
-    uint32_t up_bytes = 0, up_ring_at = 0;
-    GLuint up_buffer = 0;
-    if (up_vertices) {
-        up_bytes = up_vertex_bytes ? up_vertex_bytes
-                                   : up_draw_vertex_bytes(vertex_count, indexed, up_indices, up_index32, up_stride);
-        /* UP data through the streaming ring: a glBufferData per draw made the Adreno driver
-         * allocate (and later free) GPU memory with an ioctl each, a third of the frame's CPU
-         * time in kernel calls on sprite- and particle-heavy scenes. */
-        uint8_t *dst = ring_alloc(up_bytes, &up_ring_at);
-        if (dst) {
-            memcpy(dst, up_vertices, up_bytes);
-            up_buffer = ring_buffer;
-        } else {
-            up_ring_at = 0;
-            if (!up_vbo) glGenBuffers(1, &up_vbo);
-            glBindBuffer(GL_ARRAY_BUFFER, up_vbo);
-            glBufferData(GL_ARRAY_BUFFER, up_bytes, up_vertices, GL_STREAM_DRAW);
-            up_buffer = up_vbo;
-        }
-    }
-    uint32_t instances = (d->st.stream_freq[0] & 0x40000000u) ? (d->st.stream_freq[0] & 0x3FFFFFFFu) : 0;
-    uint32_t first_vertex = 0, last_vertex = 0;
-    const d3d_vertex_element *elements[16];
-    uint32_t stream_end[16] = {0}, stream_lo[16] = {0}, stream_bytes[16] = {0};
-    int buffer_streams = 0, local_streams = 0;
-    for (int i = 0; i < attr_count; ++i) {
-        const d3d_vertex_element *e = elements[i] = find_element(d, attr_usage[i], attr_index[i]);
-        if (!e || (up_vertices && e->stream == 0)) continue;
-        d3d_buffer *b = (d3d_buffer *)d->st.streams[e->stream];
-        if (!b) continue;
-        buffer_streams = 1;
-        uint32_t end = e->offset + attr_bytes[e->type];
-        if (end > stream_end[e->stream]) stream_end[e->stream] = end;
-        if (b->dirty_pages) local_streams = 1;
-    }
-    /* UP stream zero already has its exact copied size; only buffer streams need index bounds. */
-    int vertex_bounds = buffer_streams && draw_vertex_bounds((d3d_buffer *)d->st.indices, up_indices, up_index32,
-        start_vertex, vertex_count, indexed, base_vertex, start_index, &first_vertex, &last_vertex);
-    int32_t draw_base = (int32_t)base_vertex;
-    local_streams = local_streams && !up_vertices && !up_indices && vertex_bounds &&
-        draw_rebase(base_vertex, first_vertex, indexed, &draw_base);
-    if (local_streams) for (unsigned stream = 0; stream < 16; ++stream) if (stream_end[stream]) {
-        d3d_buffer *b = (d3d_buffer *)d->st.streams[stream];
-        int instanced = instances && (d->st.stream_freq[stream] & 0x80000000u);
-        if (!draw_stream_range(b->size, d->st.stream_offset[stream], d->st.stream_stride[stream], stream_end[stream],
-            instanced ? 0 : first_vertex, instanced ? instances - 1u : last_vertex,
-            &stream_lo[stream], &stream_bytes[stream])) { local_streams = 0; break; }
-    }
-    uint32_t sparse_bytes[16] = {0}, sparse_offsets[16] = {0};
-    uint32_t sparse_count = local_streams && indexed ?
-        draw_sparse_prepare(d, start_index, vertex_count, base_vertex, first_vertex, last_vertex,
-                            instances, stream_end, stream_bytes, sparse_bytes, sparse_offsets) : 0;
-    if (sparse_count) draw_base = 0;
-    if (local_streams) memset(stream_ring, 0xFF, sizeof stream_ring);
-    if (!local_streams) draw_base = (int32_t)base_vertex;
-    else for (unsigned stream = 0; stream < 16; ++stream) if (stream_end[stream]) {
-        d3d_buffer *b = (d3d_buffer *)d->st.streams[stream];
-        if (sparse_count && sparse_bytes[stream]) {
-            if (sparse_ring_at != UINT32_MAX) stream_ring[stream] = sparse_ring_at + sparse_offsets[stream];
-            else draw_stream_upload(stream, sparse_bytes[stream], sparse_data + sparse_offsets[stream]);
-            ++vb_upload_calls;
-            vb_upload_bytes += sparse_bytes[stream];
-            vb_upload_frame_bytes += sparse_bytes[stream];
-        } else if (b->dirty_pages) {
-            draw_stream_upload(stream, stream_bytes[stream], (const uint8_t *)GPTR(BUF_RT(b)->rt_shadow) + stream_lo[stream]);
-            ++vb_upload_calls;
-            vb_upload_bytes += stream_bytes[stream];
-            vb_upload_frame_bytes += stream_bytes[stream];
+    if (__builtin_expect(rhi_trace_enabled, 0)) rhi_gles_route_count(0);
+    RhiGlesResources v = rhi_gles_resources(d);
+    RhiDrawRecord a = {primitive, prim_count, base_vertex, min_index, indexed ? start_index : start_vertex,
+        0, indexed ? RHI_DRAW_INDEXED_BIT : 0, 0};
+    RhiGlesUP up = {up_vertices, up_indices, up_stride, up_vertex_bytes, up_index32};
+    return rhi_gles_draw_kernel(&a, &v, &up, vertex_count);
+}
 
+/* Mode 2 hashes canonical backend inputs, excluding padding, guest stat
+ * addresses and queue metadata. It executes each original draw exactly once. */
+static uint64_t draw_hash_bytes(uint64_t hash, const void *data, size_t bytes)
+{
+    const uint8_t *p = data;
+    for (size_t i = 0; i < bytes; ++i) hash = (hash ^ p[i]) * UINT64_C(1099511628211);
+    return hash;
+}
+static uint64_t draw_state_hash(const d3d_device *d, const RhiDrawBackendArgs *a, uint32_t num_vertices, const void *indices)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+#define DRAW_HASH(value) hash = draw_hash_bytes(hash, &(value), sizeof(value))
+    DRAW_HASH(a->primitive); DRAW_HASH(a->prim_count); DRAW_HASH(a->base_vertex);
+    DRAW_HASH(a->min_index); DRAW_HASH(a->start_vertex); DRAW_HASH(a->start_index);
+    DRAW_HASH(a->vertex_count); DRAW_HASH(a->indexed); DRAW_HASH(num_vertices);
+    const d3d_state *s = &d->st;
+    DRAW_HASH(s->rs); DRAW_HASH(s->ss); DRAW_HASH(s->tss); DRAW_HASH(s->transforms);
+    DRAW_HASH(s->constants); DRAW_HASH(s->viewport); DRAW_HASH(s->viewport_z); DRAW_HASH(s->scissor);
+    DRAW_HASH(s->textures); DRAW_HASH(s->streams); DRAW_HASH(s->stream_offset);
+    DRAW_HASH(s->stream_stride); DRAW_HASH(s->stream_freq); DRAW_HASH(indices);
+    DRAW_HASH(s->decl); DRAW_HASH(s->fvf); DRAW_HASH(s->vs); DRAW_HASH(s->ps);
+    DRAW_HASH(s->material); DRAW_HASH(s->lights); DRAW_HASH(s->light_enable); DRAW_HASH(s->clip_planes);
+    DRAW_HASH(d->rt); DRAW_HASH(d->ds); DRAW_HASH(d->backbuffer);
+#undef DRAW_HASH
+    return hash;
+}
+static RhiDrawRecord compare_draw;
+/* Producer bookkeeping and consumer candidate hash have separate ownership. */
+static uint32_t compare_vertices;
+static uint64_t compare_candidate_hash;
+static int compare_armed, compare_submitted;
+static void draw_compare_result(uint64_t have, uint64_t want)
+{
+    int mismatch = have != want;
+    /* Compare diagnostics exist in mode 2 even without route tracing. */
+    rhi_draw_count(0, 1, mismatch);
+    if (mismatch) {
+        static _Atomic unsigned reported;
+        if (atomic_fetch_add_explicit(&reported, 1, memory_order_relaxed) < 8) void_log("[rhi] mismatch backend draw hash: %016llX expected %016llX",
+            (unsigned long long)have, (unsigned long long)want);
+    }
+}
+static void run_compare_candidate(void *args)
+{
+    const RhiDrawRecord *a = args;
+    /* Seed from the last original snapshot, then exercise the actual compact
+     * decoder without changing backend state or constant-upload generations. */
+    static d3d_device shadow;
+    shadow.st = RDEV->st;
+    memcpy(shadow.rt, RDEV->rt, sizeof shadow.rt);
+    shadow.ds = RDEV->ds; shadow.backbuffer = RDEV->backbuffer;
+    (void)d3d_rt_decode_draw_state(&shadow, a + 1);
+    if (d3d_vk_active) rhi_vk_compare_record(&shadow, a);
+    if (!d3d_vk_active) {
+        rhi_gles_compare_record = *a;
+        rhi_gles_compare_resources = rhi_gles_resources(&shadow);
+        rhi_gles_compare_pending = a->primitives != 0;
+        /* Zero draws never apply raster state, so cannot advance QA's held key. */
+        if (rhi_gles_compare_pending)
+            rhi_gles_compare_raster = rhi_gles_capture_state(&rhi_gles_compare_resources);
+    }
+    RhiDrawBackendArgs normalized = rhi_draw_backend_args(a);
+    compare_candidate_hash = draw_state_hash(&shadow, &normalized, a->num_vertices, shadow.st.indices);
+}
+void rhi_draw_compare_begin(d3d_device *d, const RhiDrawRecord *a, void *indices)
+{
+    compare_draw = *a;
+    compare_vertices = 0;
+    compare_armed = 1; compare_submitted = 0;
+    d3d_rt_compare_record(d, a, sizeof *a, run_compare_candidate, indices);
+}
+void rhi_draw_compare_vertices(uint32_t num_vertices)
+{
+    if (compare_armed) compare_vertices = num_vertices;
+}
+
+/* The compact record reaches the GLES kernel without D3D draw arguments. */
+static int rhi_gl_draw_record(d3d_device *d, const RhiDrawRecord *a)
+{
+    if (!a->primitives) return 1;
+    if (__builtin_expect(rhi_trace_enabled, 0)) rhi_gles_route_count(1);
+    return rhi_gles_draw_kernel(a, rhi_gles_bound_resources(d), NULL, rhi_draw_vertex_count(a));
+}
+static void rhi_slice_draw_failure(d3d_device *d, const RhiDrawRecord *a, const char *routine)
+{
+    if (!rhi_slice_active()) return;
+    const char *reason = !d->rt[0] ? "missing-render-target" : !d->st.decl ? "missing-declaration" :
+        !d->st.vs ? "missing-vertex-shader" : !d->st.ps ? "missing-pixel-shader" :
+        (a->flags & RHI_DRAW_INDEXED_BIT) && !(a->flags & RHI_DRAW_UP_BIT) && !d->st.indices ?
+        "missing-index-buffer" : "backend-draw-rejected";
+    if (rhi_slice_active() && d->st.decl && !strcmp(reason, "backend-draw-rejected")) {
+        const d3d_decl *decl = d->st.decl;
+        for (int i = 0; i < decl->count; ++i) {
+            unsigned stream = decl->elements[i].stream;
+            if (stream < 16 && !d->st.streams[stream] &&
+                !((a->flags & RHI_DRAW_UP_BIT) && stream == 0)) { reason = "missing-vertex-stream"; break; }
         }
     }
-    uint32_t want = 0;
-    if (!attr_cache_ready) {
-        for (int i = 0; i < 16; ++i) attr_cache[i].buffer = FB_UNKNOWN;
-        attr_cache_ready = 1;
-    }
-    GLuint array_buffer = FB_UNKNOWN;
-    for (int i = 0; i < attr_count; ++i) {
-        const d3d_vertex_element *e = elements[i];
-        if (!e) {
-            if (attr_usage[i] == 10) glVertexAttrib4f((GLuint)i, 1, 1, 1, 1);
-            else glVertexAttrib4f((GLuint)i, 0, 0, 0, 1);
-            continue;
-        }
-        const attr_format *f = &attr_formats[e->type];
-        uintptr_t offset;
-        GLsizei stride;
-        GLuint buffer;
-        if (up_vertices && e->stream == 0) {
-            buffer = up_buffer;
-            offset = (uintptr_t)up_ring_at + e->offset;
-            stride = (GLsizei)up_stride;
-        } else {
-            d3d_buffer *b = (d3d_buffer *)d->st.streams[e->stream];
-            if (!b) { glVertexAttrib4f((GLuint)i, 0, 0, 0, 1); continue; }
-            int instanced = instances && (d->st.stream_freq[e->stream] & 0x80000000u);
-            if (local_streams && (b->dirty_pages || (sparse_count && !instanced))) {
-                if (stream_ring[e->stream] != UINT32_MAX) {
-                    buffer = ring_buffer; offset = (uintptr_t)stream_ring[e->stream] + e->offset;
-                } else {
-                    buffer = stream_vbos[e->stream]; offset = e->offset;
-                }
-            } else {
-                buffer_flush_vertices(b, (uint64_t)d->st.stream_offset[e->stream] + e->offset,
-                    d->st.stream_stride[e->stream], attr_bytes[e->type],
-                    instanced ? 0 : first_vertex, instanced ? instances - 1u : last_vertex,
-                    instanced || vertex_bounds);
-                buffer = b->gl;
-                offset = (uintptr_t)d->st.stream_offset[e->stream] + e->offset;
-                if (local_streams && !instanced) offset += (uintptr_t)first_vertex * d->st.stream_stride[e->stream];
-            }
-            stride = (GLsizei)d->st.stream_stride[e->stream];
-        }
-        attr_state *c = &attr_cache[i];
-        if (c->buffer != buffer || c->size != f->size || c->type != f->type || c->norm != f->norm || c->stride != stride ||
-            c->offset != offset) {
-            if (array_buffer != buffer) { glBindBuffer(GL_ARRAY_BUFFER, buffer); array_buffer = buffer; }
-            glVertexAttribPointer((GLuint)i, f->size, f->type, f->norm, stride, (const void *)offset);
-            c->buffer = buffer; c->size = f->size; c->type = f->type; c->norm = f->norm; c->stride = stride; c->offset = offset;
-        }
-        GLuint divisor = (instances && (d->st.stream_freq[e->stream] & 0x80000000u)) ? 1u : 0u;
-        if (c->divisor != divisor) { glVertexAttribDivisor((GLuint)i, divisor); c->divisor = divisor; }
-        want |= 1u << i;
-    }
-    for (int i = 0; i < 16; ++i) {
-        uint32_t bit = 1u << i;
-        if ((want & bit) && !(enabled_attribs & bit)) glEnableVertexAttribArray((GLuint)i);
-        if (!(want & bit) && (enabled_attribs & bit)) glDisableVertexAttribArray((GLuint)i);
-    }
-    enabled_attribs = want;
-    GLuint trace_query = 0;
-    if (tracing(d)) {
-        /* The first vertex as the draw reads it, and the transform constants. */
-        const d3d_vertex_element *pe = find_element(d, 0, 0);
-        uint32_t index = start_vertex;
-        if (indexed && !up_indices && d->st.indices) {
-            d3d_buffer *ib = (d3d_buffer *)d->st.indices;
-            index = ib->format == 102 ? MEM32(BUF_RT(ib)->rt_shadow + start_index * 4u) : MEM16(BUF_RT(ib)->rt_shadow + start_index * 2u);
-            index += base_vertex;
-        }
-        float pos[4] = { 0, 0, 0, 0 };
-        if (pe && pe->type <= 3) {
-            const uint8_t *vb = NULL;
-            uint32_t stride = 0;
-            if (up_vertices && pe->stream == 0) { vb = (const uint8_t *)up_vertices; stride = up_stride; }
-            else if (d->st.streams[pe->stream]) {
-                d3d_buffer *b = (d3d_buffer *)d->st.streams[pe->stream];
-                vb = (const uint8_t *)GPTR(BUF_RT(b)->rt_shadow + d->st.stream_offset[pe->stream]);
-                stride = d->st.stream_stride[pe->stream];
-            }
-            if (vb) memcpy(pos, vb + (size_t)index * stride + pe->offset, 4u * (pe->type + 1u));
-        }
-        const float *c = &d->st.vs_f[0][0];
-        void_log("[trace]   v%u pos (%g %g %g %g) usage %u type %d; c0 (%g %g %g %g) c1 (%g %g %g %g) c2 (%g %g %g %g) c3 (%g %g %g %g)",
-            index, pos[0], pos[1], pos[2], pos[3], pe ? pe->usage : 99, pe ? pe->type : -1, c[0], c[1], c[2], c[3], c[4], c[5],
-            c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
-        char tex[256];
-        size_t tn = 0;
-        tex[0] = 0;
-        for (int s2 = 0; s2 < 8; ++s2) {
-            d3d_texture *t = (d3d_texture *)d->st.textures[s2];
-            if (t && (ps_samplers & (1u << s2)))
-                tn += (size_t)snprintf(tex + tn, sizeof tex - tn, " s%d=%ux%u/%u", s2, t->width, t->height, t->format);
-        }
-        uint32_t ck = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
-        {
-            d3d_decl *dd = (d3d_decl *)d->st.decl;
-            char dl[256];
-            size_t dn = 0;
-            dl[0] = 0;
-            for (int i = 0; dd && i < dd->count && dn < sizeof dl - 24; ++i)
-                dn += (size_t)snprintf(dl + dn, sizeof dl - dn, " %u.%u:t%u@%u", dd->elements[i].usage, dd->elements[i].usage_index,
-                    dd->elements[i].type, dd->elements[i].offset);
-            void_log("[trace]   decl%s (fvf %X, set vs %08X)", dl, d->st.fvf, shader_tag(d->st.vs));
-        }
-        void_log("[trace] draw from %08X prim %u count %u%s vs %08X ps %08X%s blend %u(%u,%u) z %u/%u/%u cull %u cw %X vp %u,%u %ux%u%s",
-            g_icall_from[ck], primitive, vertex_count, indexed ? " indexed" : "", shader_tag(vs), shader_tag(ps), (!vs && !ps) ? " (ff)" : "",
-            d->st.rs[27], d->st.rs[19], d->st.rs[20], d->st.rs[7], d->st.rs[14], d->st.rs[23], d->st.rs[22], d->st.rs[168],
-            d->st.viewport[0], d->st.viewport[1], d->st.viewport[2], d->st.viewport[3], tex);
-    }
-    if (tracing(d)) {
-        static int textures_traced;
-        if (getenv("VOID_TRACE_TEXTURES") && textures_traced < 24) {
-            d3d_texture *tt = (d3d_texture *)d->st.textures[0];
-            if (tt && tt->rtype == D3DRTYPE_TEXTURE) {
-                ++textures_traced;
-                if (tt->surfaces && tt->surfaces[0]) trace_dump(d, tt->surfaces[0], "stage 0 texture");
-            }
-        }
-        if (vs || ps) d3d_shader_trace();
-        if (!vs && !ps) {
-            /* Fixed function: the declaration, stage 0 and the first vertices. */
-            d3d_decl *decl = (d3d_decl *)d->st.decl;
-            char line[512];
-            size_t n = 0;
-            for (int i = 0; decl && i < decl->count && n < sizeof line - 40; ++i)
-                n += (size_t)snprintf(line + n, sizeof line - n, " [s%u+%u t%u u%u.%u]", decl->elements[i].stream,
-                    decl->elements[i].offset, decl->elements[i].type, decl->elements[i].usage, decl->elements[i].usage_index);
-            const uint32_t *t0 = d->st.tss[0], *t1 = d->st.tss[1];
-            void_log("[trace]   ff decl%s fvf %X; ts0 op %u(%X,%X) a %u(%X,%X) tci %X ttf %X; ts1 op %u; lighting %u tf %08X",
-                line, d->st.fvf, t0[1], t0[2], t0[3], t0[4], t0[5], t0[6], t0[11], t0[24], t1[1], d->st.rs[137], d->st.rs[60]);
-            const uint8_t *vb = NULL;
-            uint32_t stride = 0;
-            if (up_vertices) { vb = (const uint8_t *)up_vertices; stride = up_stride; }
-            else if (d->st.streams[0]) {
-                d3d_buffer *b = (d3d_buffer *)d->st.streams[0];
-                vb = (const uint8_t *)GPTR(BUF_RT(b)->rt_shadow + d->st.stream_offset[0]);
-                stride = d->st.stream_stride[0];
-            }
-            static int textures_dumped;
-            d3d_texture *t0tex = (d3d_texture *)d->st.textures[0];
-            if (t0tex && textures_dumped++ < 2 && t0tex->rtype == D3DRTYPE_TEXTURE)
-                if (t0tex->surfaces && t0tex->surfaces[0]) trace_dump(d, t0tex->surfaces[0], "ff stage 0 texture");
-            for (uint32_t v = 0; vb && v < 4 && v < vertex_count; ++v) {
-                const uint32_t *w = (const uint32_t *)(vb + (size_t)(start_vertex + v) * stride);
-                float f[8];
-                memcpy(f, w, sizeof f);
-                void_log("[trace]   v%u: %g %g %g %g | %08X %08X | %g %g", v, f[0], f[1], f[2], f[3], w[4], w[5], f[6], f[7]);
-            }
-        }
-        GLint view[4], scissor[4], fb = 0, status = 0;
-        GLfloat range[2];
-        glGetIntegerv(GL_VIEWPORT, view);
-        glGetIntegerv(GL_SCISSOR_BOX, scissor);
-        glGetFloatv(GL_DEPTH_RANGE, range);
-        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb);
-        status = (GLint)glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-        void_log("[trace]   gl viewport %d,%d %dx%d depth %g..%g scissor %s %d,%d %dx%d cull %d depth %d stencil %d blend %d fb %d status %04X",
-            view[0], view[1], view[2], view[3], range[0], range[1], glIsEnabled(GL_SCISSOR_TEST) ? "on" : "off", scissor[0],
-            scissor[1], scissor[2], scissor[3], glIsEnabled(GL_CULL_FACE), glIsEnabled(GL_DEPTH_TEST), glIsEnabled(GL_STENCIL_TEST),
-            glIsEnabled(GL_BLEND), fb, status);
-        GLint program = 0;
-        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
-        GLint af = glGetUniformLocation((GLuint)program, "vpAlphaFunc"), ar = glGetUniformLocation((GLuint)program, "vpAlphaRef");
-        GLint afv = -1;
-        GLfloat arv = -1;
-        if (af >= 0) glGetUniformiv((GLuint)program, af, &afv);
-        if (ar >= 0) glGetUniformfv((GLuint)program, ar, &arv);
-        void_log("[trace]   alpha test rs %u func %u ref %u; program vpAlphaFunc %d vpAlphaRef %g", d->st.rs[15], d->st.rs[25],
-            d->st.rs[24], afv, arv);
-        if (getenv("VOID_DEBUG_NOALPHA") && af >= 0) glUniform1i(af, 8);
-        raster_state_valid = 0;   /* Tracing can override the D3D raster state. */
-        if (getenv("VOID_DEBUG_NODEPTH")) glDisable(GL_DEPTH_TEST);
-        if (getenv("VOID_DEBUG_NOCULL")) glDisable(GL_CULL_FACE);
-        if (getenv("VOID_TRACE_DIFF")) {
-            free(trace_before);
-            trace_before = NULL;
-            if (!trace_read_rt0(d, &trace_before, &trace_before_w, &trace_before_h)) { free(trace_before); trace_before = NULL; }
-        }
-        glGenQueries(1, &trace_query);
-        glBeginQuery(GL_ANY_SAMPLES_PASSED, trace_query);
-    }
-    gpu_profile_begin(d->frame);
-    GLenum mode = gl_mode(primitive);
-    if (indexed) {
-        if (up_indices) {
-            uint32_t index_bytes = vertex_count * (up_index32 ? 4u : 2u), index_at = 0;
-            uint8_t *dst = ring_alloc(index_bytes, &index_at);
-            GLuint element = ring_buffer;
-            if (dst) memcpy(dst, up_indices, index_bytes);
-            else {
-                index_at = 0;
-                if (!up_ibo) glGenBuffers(1, &up_ibo);
-                element = up_ibo;
-            }
-            if (elem_buffer != element) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, element); elem_buffer = element; }
-            if (!dst) glBufferData(GL_ELEMENT_ARRAY_BUFFER, index_bytes, up_indices, GL_STREAM_DRAW);
-            glDrawElements(mode, (GLsizei)vertex_count, up_index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
-                           (const void *)(uintptr_t)index_at);
-        } else {
-            d3d_buffer *ib = (d3d_buffer *)d->st.indices;
-            if (!ib) { void_log("[gl] indexed draw without an index buffer"); return 0; }
-            uint64_t index_lo = (uint64_t)start_index * (ib->format == 102 ? 4u : 2u);
-            uint64_t index_hi = index_lo + (uint64_t)vertex_count * (ib->format == 102 ? 4u : 2u);
-            GLuint element = ib->gl;
-            int compact = sparse_count || (ib->dirty_pages && index_hi <= ib->size);
-            uint32_t compact_at = 0;
-            if (compact) {
-                const void *data = sparse_count ? (const void *)sparse_indices : (const uint8_t *)GPTR(BUF_RT(ib)->rt_shadow) + index_lo;
-                uint32_t size = sparse_count ? vertex_count * 4u : (uint32_t)(index_hi - index_lo);
-                uint8_t *dst = ring_alloc(size, &compact_at);
-                if (dst) {
-                    memcpy(dst, data, size);
-                    element = ring_buffer;
-                } else {
-                    compact_at = 0;
-                    draw_buffer_upload(&up_ibo, size, data);
-                    element = up_ibo;
-                }
-            } else if (index_hi <= ib->size) d3d_buffer_flush_range(ib, (uint32_t)index_lo, (uint32_t)index_hi);
-            else d3d_buffer_flush(ib);
-            if (elem_buffer != element) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, element); elem_buffer = element; }
-            int i32 = sparse_count || ib->format == 102;
-            const void *ptr = (const void *)(uintptr_t)(compact ? compact_at : start_index * (i32 ? 4u : 2u));
-            if (instances)
-                glDrawElementsInstancedBaseVertex(mode, (GLsizei)vertex_count, i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, ptr,
-                    (GLsizei)instances, draw_base);
-            else if (vertex_bounds) {
-                /* GL ranges describe raw indices, before base-vertex rebasing. */
-                GLuint lo = sparse_count ? 0 : first_vertex - base_vertex;
-                GLuint hi = sparse_count ? sparse_count - 1u : last_vertex - base_vertex;
-                glDrawRangeElementsBaseVertex(mode, lo, hi, (GLsizei)vertex_count,
-                    i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, ptr, draw_base);
-            }
-            else
-                glDrawElementsBaseVertex(mode, (GLsizei)vertex_count, i32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, ptr, draw_base);
-        }
-    } else {
-        GLint draw_start = local_streams ? 0 : (GLint)start_vertex;
-        if (instances) glDrawArraysInstanced(mode, draw_start, (GLsizei)vertex_count, (GLsizei)instances);
-        else glDrawArrays(mode, draw_start, (GLsizei)vertex_count);
-    }
-    /* GL errors stay set until read: present checks once per frame, a traced
-     * draw at once (a per-draw glGetError is a driver entry ~430 times a frame). */
-    GLenum e = trace_query ? glGetError() : GL_NO_ERROR;
-    if (e) {
-        static int warned;
-        if (warned++ < 20) void_log("[gl] draw error %04X (prim %u count %u indexed %d)", e, primitive, vertex_count, indexed);
-    }
-    if (trace_query) {
-        glEndQuery(GL_ANY_SAMPLES_PASSED);
-        GLuint passed = 0;
-        glGetQueryObjectuiv(trace_query, GL_QUERY_RESULT, &passed);
-        glDeleteQueries(1, &trace_query);
-        GLint program = 0;
-        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
-        void_log("[trace]   samples passed: %s (program %d, error %04X)", passed ? "yes" : "NONE", program, e);
-        uint8_t *after = NULL;
-        uint32_t w = 0, h = 0;
-        if (trace_before && trace_read_rt0(d, &after, &w, &h) && w == trace_before_w && h == trace_before_h) {
-            uint32_t changed = 0, x0 = w, y0 = h, x1 = 0, y1 = 0;
-            double sum_before = 0, sum_after = 0;
-            for (uint32_t y = 0; y < h; ++y)
-                for (uint32_t x = 0; x < w; ++x) {
-                    const uint8_t *a = trace_before + 4 * ((size_t)y * w + x), *b = after + 4 * ((size_t)y * w + x);
-                    if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2]) {
-                        ++changed;
-                        sum_before += a[0] + a[1] + a[2];
-                        sum_after += b[0] + b[1] + b[2];
-                        if (x < x0) x0 = x;
-                        if (y < y0) y0 = y;
-                        if (x > x1) x1 = x;
-                        if (y > y1) y1 = y;
-                    }
-                }
-            if (changed)
-                void_log("[trace]   changed %u px in (%u,%u)-(%u,%u), mean rgb %.1f -> %.1f", changed, x0, y0, x1, y1,
-                    sum_before / (3.0 * changed), sum_after / (3.0 * changed));
-            else
-                void_log("[trace]   changed nothing");
-        }
-        free(after);
-    }
-    return 1;
+    rhi_slice_note(routine, reason, (uintptr_t)d->rt[0], (uintptr_t)d->st.decl,
+        (uintptr_t)d->st.vs, (uintptr_t)d->st.ps);
+}
+static void run_rhi_draw(void *args)
+{
+    const RhiDrawRecord *a = args;
+    const uint8_t *state = (const uint8_t *)(a + 1);
+    (void)d3d_rt_apply_draw_state(state);
+    if (!a->primitives) return;
+    int ok = d3d_vk_active ? rhi_vk_draw_record(RDEV, a) : rhi_gl_draw_record(RDEV, a);
+    if (!ok) rhi_slice_draw_failure(RDEV, a, "run_rhi_draw");
+}
+void rhi_draw_submit(d3d_device *d, const RhiDrawRecord *a)
+{
+    /* Zero draws still updated UE stats and (indexed) SetIndices on producer;
+     * originals issue no backend draw, snapshot or buffer read in that case. */
+    if (!a->primitives) return;
+    d3d_rt_draw_record(d, a, sizeof *a, run_rhi_draw);
 }
 
 typedef struct {
@@ -1704,40 +1756,173 @@ static void run_draw(void *args)
         a->up_indices ? data + ((a->up_vertex_bytes + 15u) & ~15u) : NULL, a->up_index32);
 }
 
+typedef struct { draw_args draw; uint32_t num_vertices; } compare_draw_args;
+static void run_draw_compare(void *args)
+{
+    const compare_draw_args *a = args;
+    const draw_args *v = &a->draw;
+    RhiDrawBackendArgs actual = {v->primitive, v->start_vertex, v->vertex_count, v->prim_count,
+        v->base_vertex, v->start_index, v->min_index, v->indexed};
+    draw_compare_result(draw_state_hash(RDEV, &actual, a->num_vertices, RDEV->st.indices), compare_candidate_hash);
+    if (v->prim_count) run_draw((void *)&a->draw);
+    if (!d3d_vk_active && rhi_gles_compare_pending) {
+        draw_compare_result(1, 0);
+        rhi_gles_compare_pending = 0;
+    }
+    if (d3d_vk_active) rhi_vk_compare_finish();
+}
+
+static void run_compare_finish(void *args)
+{
+    (void)args;
+    rhi_gles_compare_pending = 0;
+    if (d3d_vk_active) rhi_vk_compare_finish();
+}
+void rhi_draw_compare_end(d3d_device *d)
+{
+    if (!compare_armed) return;
+    unsigned expected = compare_draw.primitives ? 1u : 0u;
+    if ((unsigned)compare_submitted != expected) {
+        draw_compare_result((uint64_t)compare_submitted, expected);
+        d3d_rt_call(run_compare_finish, NULL, 0);
+    } else if (!expected) {
+        /* A zero original does not queue a backend call. Compare its resulting
+         * state in order, and leave all buffer read positions untouched. */
+        d3d_rt_sync_state(d);
+        compare_draw_args a = {0};
+        RhiDrawBackendArgs v = rhi_draw_backend_args(&compare_draw);
+        a.draw = (draw_args){v.primitive, v.start_vertex, 0, 0, v.base_vertex,
+            v.start_index, v.min_index, v.indexed, 0, 0, 0, 0, 0};
+        a.num_vertices = compare_vertices;
+        d3d_rt_call(run_draw_compare, &a, sizeof a);
+    }
+    compare_armed = 0;
+}
+
+#define RHI_UP_IMPLEMENTATION
+#include "rhi_up.inc"
+#undef RHI_UP_IMPLEMENTATION
+
+#include "rhi_postfx.inc"
+
 /* The game's thread: the state the draw reads, then the draw with a copy of
  * its UP data; the buffers it reads are marked (d3d9_resource.c). */
-int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count,
+static int queue_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count,
     uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index,
-    const void *up_vertices, uint32_t up_stride, const void *up_indices, int up_index32)
+    const void *up_vertices, uint32_t up_stride, const void *up_indices, int up_index32, const RhiUPSpan *span)
 {
-    if (d3d_rt_executing())
+    if (d3d_rt_executing() && !up_vertices)
         return gl_draw(d, primitive, start_vertex, vertex_count, prim_count, indexed, base_vertex, start_index,
-                       min_index, up_vertices, up_stride, 0, up_indices, up_index32);
-    uint32_t vertex_bytes = 0, index_bytes = 0;
-    if (up_vertices) {
-        vertex_bytes = up_draw_vertex_bytes(vertex_count, indexed, up_indices, up_index32, up_stride);
-        if (indexed && up_indices) index_bytes = vertex_count * (up_index32 ? 4u : 2u);
-    }
+                       min_index, NULL, up_stride, 0, up_indices, up_index32);
+    uint32_t vertex_bytes = span ? span->vertex_bytes : 0, index_bytes = span ? span->index_bytes : 0;
     d3d_rt_sync_state(d);
-    draw_args *a = (draw_args *)d3d_rt_begin(run_draw, (uint32_t)sizeof *a + ((vertex_bytes + 15u) & ~15u) + index_bytes);
+    int compare = compare_armed && !up_vertices && !up_indices;
+    uint32_t header_bytes = compare ? (uint32_t)sizeof(compare_draw_args) : (uint32_t)sizeof(draw_args);
+    draw_args *a = d3d_rt_begin(compare ? run_draw_compare : run_draw,
+        header_bytes + ((vertex_bytes + 15u) & ~15u) + index_bytes);
+    if (compare) {
+        ((compare_draw_args *)a)->num_vertices = compare_vertices;
+        ++compare_submitted;
+    }
     *a = (draw_args){ primitive, start_vertex, vertex_count, prim_count, base_vertex, start_index, min_index,
                       indexed, up_index32, up_vertices != NULL, up_indices != NULL && index_bytes, up_stride, vertex_bytes };
     uint8_t *data = (uint8_t *)(a + 1);
     if (vertex_bytes) memcpy(data, up_vertices, vertex_bytes);
-    if (index_bytes) memcpy(data + ((vertex_bytes + 15u) & ~15u), up_indices, index_bytes);
+    if (index_bytes) {
+        uint32_t unit = up_index32 ? 4u : 2u;
+        uint8_t *dst = data + span->index_offset;
+        for (uint32_t i = 0; i < span->elements; ++i) {
+            uint32_t value = 0;
+            memcpy(&value, (const uint8_t *)up_indices + (size_t)i * unit, unit);
+            value -= span->first_vertex;
+            memcpy(dst + (size_t)i * unit, &value, unit);
+        }
+    }
+    /* Compare the legacy queue-owned result, including the bytes actually
+     * copied, before publication can retire/reuse this record. */
+    if (__builtin_expect(rhi_up_qa.armed, 0) && up_vertices)
+        rhi_up_compare_observe(a->primitive, a->prim_count, a->min_index, a->indexed,
+            data, a->up_stride, index_bytes ? data + ((vertex_bytes + 15u) & ~15u) : NULL, a->up_index32, a->up_vertex_bytes, index_bytes);
+    if (__builtin_expect(rhi_postfx_compare_enabled, 0) && up_vertices)
+        rhi_postfx_observe_enqueue(d,a->primitive,a->prim_count,
+            up_stride?vertex_bytes/up_stride:0,up_stride,vertex_bytes,index_bytes,up_index32,
+            data,index_bytes?data+span->index_offset:NULL);
     d3d_rt_commit();
+    if (__builtin_expect(rhi_postfx_compare_enabled, 0) && up_vertices)
+        rhi_postfx_validate_enqueued(d);
     uint64_t at = d3d_rt_position();
     if (at) {
         for (int i = 0; i < 16; ++i) if (d->st.streams[i]) BUF_RT((d3d_buffer *)d->st.streams[i])->read_at = at;
-        if (d->st.indices) BUF_RT((d3d_buffer *)d->st.indices)->read_at = at;
+        if (indexed && d->st.indices) BUF_RT((d3d_buffer *)d->st.indices)->read_at = at;
     }
     return 1;
 }
 
+static int rhi_legacy_up_draw(d3d_device *d, const RhiDrawRecord *draw,
+    const void *vertices, uint32_t stride, const void *indices, int index32, const RhiUPSpan *span)
+{
+    const uint8_t *start = (const uint8_t *)vertices + (size_t)span->first_vertex * stride;
+    return queue_draw(d, draw->primitive, 0, span->elements, draw->primitives,
+        !!(draw->flags & RHI_DRAW_INDEXED_BIT), 0, 0, 0, start, stride, indices, index32, span);
+}
+
+int d3d_gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count,
+    uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index,
+    const void *up_vertices, uint32_t up_stride, const void *up_indices, int up_index32)
+{
+    if (up_vertices) {
+        RhiDrawRecord draw = {primitive, prim_count, 0, min_index, 0,
+            UINT32_MAX - min_index, indexed ? RHI_DRAW_INDEXED_BIT : 0, 0};
+        uintptr_t va = (uintptr_t)up_vertices - (uintptr_t)GPTR(0);
+        uintptr_t ia = up_indices ? (uintptr_t)up_indices - (uintptr_t)GPTR(0) : 0;
+        RhiUPSpan span;
+        if (va > UINT32_MAX || ia > UINT32_MAX ||
+            !rhi_up_guest_span(&draw, (uint32_t)va, up_stride, (uint32_t)ia, up_index32, &span)) return 0;
+        return rhi_legacy_up_draw(d, &draw, up_vertices, up_stride, up_indices, up_index32, &span);
+    }
+    return queue_draw(d, primitive, start_vertex, vertex_count, prim_count, indexed, base_vertex,
+        start_index, min_index, NULL, up_stride, up_indices, up_index32, NULL);
+}
+
 /* ---------------------------------------------------------------- clear */
+/* Only disable scissor when every aspect written is covered, including unequal MRT sizes. */
+static int probe_clear_covers(const d3d_surface *s, const int32_t r[4])
+{
+    return s && r[0] <= 0 && r[1] <= 0 && (int64_t)r[2] >= s->width && (int64_t)r[3] >= s->height;
+}
+static int probe_clear_whole(d3d_device *d, GLbitfield mask, const int32_t r[4])
+{
+    if (!probe_full_clear || !mask) return 0;
+    if (mask & GL_COLOR_BUFFER_BIT)
+        for (unsigned i = 0; i < 4; ++i)
+            if (d->rt[i] && !probe_clear_covers(d->rt[i], r)) return 0;
+    if ((mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) && !probe_clear_covers(d->ds, r)) return 0;
+    return 1;
+}
+static void probe_clear_issue(d3d_device *d, GLbitfield mask)
+{
+    glDisable(GL_SCISSOR_TEST);
+    if (probe_clear_invalidate) {
+        GLenum aspects[6];
+        GLsizei n = 0;
+        if (mask & GL_COLOR_BUFFER_BIT)
+            for (unsigned i = 0; i < 4; ++i)
+                if (d->rt[i] && d->rt[i]->fmt && d->rt[i]->fmt->internal)
+                    aspects[n++] = GL_COLOR_ATTACHMENT0 + i;
+        if (mask & GL_DEPTH_BUFFER_BIT) aspects[n++] = GL_DEPTH_ATTACHMENT;
+        if ((mask & GL_STENCIL_BUFFER_BIT) && d->ds && d->ds->fmt && d->ds->fmt->stencil)
+            aspects[n++] = GL_STENCIL_ATTACHMENT;
+        if (n) { glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, n, aspects); ++probe_invalidates; }
+    }
+    glClear(mask);
+    ++probe_full_clears;
+    /* A subsequent rectangle in the same record may be partial. */
+    glEnable(GL_SCISSOR_TEST);
+}
 void d3d_gl_clear_rects(d3d_device *d, uint32_t count, const int32_t *rects, uint32_t flags, uint32_t color, float z,
     uint32_t stencil)
 {
+    if (d3d_vk_active) { d3d_vk_clear(d, count, rects, flags, color, z, stencil); return; }
     raster_state_valid = 0;
     d3d_gl_bind_targets(d);
     if (tracing(d)) void_log("[trace] clear flags %X color %08X z %g stencil %u rects %u", flags, color, z, stencil, count);
@@ -1765,8 +1950,9 @@ void d3d_gl_clear_rects(d3d_device *d, uint32_t count, const int32_t *rects, uin
     glEnable(GL_SCISSOR_TEST);
     if (!count || !rects) {
         if (vx2 > vx && vy2 > vy) {
-            ui_scissor(d, vx, vy, vx2 - vx, vy2 - vy);
-            glClear(mask);
+            int32_t r[4] = {vx, vy, vx2, vy2};
+            if (probe_clear_whole(d, mask, r)) probe_clear_issue(d, mask);
+            else { ui_scissor(d, vx, vy, vx2 - vx, vy2 - vy); glClear(mask); }
         }
     } else {
         for (uint32_t i = 0; i < count; ++i) {
@@ -1777,36 +1963,83 @@ void d3d_gl_clear_rects(d3d_device *d, uint32_t count, const int32_t *rects, uin
             if (x2 > vx2) x2 = vx2;
             if (y2 > vy2) y2 = vy2;
             if (x2 <= x1 || y2 <= y1) continue;
-            ui_scissor(d, x1, y1, x2 - x1, y2 - y1);
-            glClear(mask);
+            int32_t r[4] = {x1, y1, x2, y2};
+            if (probe_clear_whole(d, mask, r)) probe_clear_issue(d, mask);
+            else { ui_scissor(d, x1, y1, x2 - x1, y2 - y1); glClear(mask); }
         }
     }
     glDisable(GL_SCISSOR_TEST);
 }
 
-typedef struct { uint32_t count, flags, color, stencil; float z; } clear_args;
+#define RHI_TARGET_GLES
+#include "rhi_targets.inc"
+#undef RHI_TARGET_GLES
 
 static void run_clear(void *args)
 {
-    const clear_args *a = (const clear_args *)args;
-    d3d_gl_clear_rects(RDEV, a->count, a->count ? (const int32_t *)(a + 1) : NULL, a->flags, a->color, a->z, a->stencil);
+    const RhiClearRecord *a = args;
+    const int32_t *rects = a->count ? (const int32_t *)(a + 1) : NULL;
+    if (a->native) {
+        if (d3d_vk_active) rhi_vk_clear_record(RDEV, a, rects);
+        else rhi_gl_clear_record(RDEV, a, rects);
+    } else d3d_gl_clear_rects(RDEV, a->count, rects, a->flags, a->color, a->z, a->stencil);
 }
 
-/* The game's thread: rects are guest {x1, y1, x2, y2} quadruples, copied. */
-void d3d_gl_clear(d3d_device *d, uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil)
+/* The game's thread: rects are copied before publication, and target/state
+ * spans use the existing ordered queue and existing lifetime/back-pressure. */
+static void rhi_queue_clear(d3d_device *d, uint32_t count, uint32_t rects, uint32_t flags,
+    uint32_t color, float z, uint32_t stencil, uint32_t native)
 {
     uint32_t n = rects ? count : 0;
+    if (n > (UINT32_MAX - sizeof(RhiClearRecord)) / 16u) return;
+    RhiClearRecord record = {n, flags, color, stencil, z, native};
     d3d_rt_sync_state(d);
-    clear_args *a = (clear_args *)d3d_rt_begin(run_clear, (uint32_t)sizeof *a + 16u * n);
-    *a = (clear_args){ n, flags, color, stencil, z };
+    RhiClearRecord *a = d3d_rt_begin(run_clear, (uint32_t)sizeof *a + 16u * n);
+    *a = record;
     int32_t *r = (int32_t *)(a + 1);
     for (uint32_t i = 0; i < 4 * n; ++i) r[i] = (int32_t)MEM32(rects + 4 * i);
     d3d_rt_commit();
+}
+typedef void (*rhi_clear_route)(d3d_device *, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t);
+static void rhi_clear_legacy(d3d_device *d, uint32_t n, uint32_t r, uint32_t f, uint32_t c, float z, uint32_t s)
+{ rhi_queue_clear(d, n, r, f, c, z, s, 0); }
+static void rhi_clear_native(d3d_device *d, uint32_t n, uint32_t r, uint32_t f, uint32_t c, float z, uint32_t s)
+{ rhi_queue_clear(d, n, r, f, c, z, s, !d3d_trace_active()); }
+static void rhi_clear_compare(d3d_device *d, uint32_t n, uint32_t r, uint32_t f, uint32_t c, float z, uint32_t s)
+{
+    RhiClearRecord a = {r ? n : 0, f, c, s, z, 0};
+    rhi_target_compare_clear(&a);
+    rhi_clear_legacy(d, n, r, f, c, z, s);
+}
+static rhi_clear_route rhi_clear_selected = rhi_clear_legacy, rhi_clear_untraced = rhi_clear_legacy;
+static void rhi_clear_traced(d3d_device *d, uint32_t n, uint32_t r, uint32_t f, uint32_t c, float z, uint32_t s)
+{
+    if (f & 1u) rhi_target_count(RHI_TARGET_COLOR_CLEAR);
+    if (f & 2u) rhi_target_count(RHI_TARGET_DEPTH_CLEAR);
+    if (f & 4u) rhi_target_count(RHI_TARGET_STENCIL_CLEAR);
+    if (n && r) rhi_target_count(RHI_TARGET_RECT_CLEAR);
+    rhi_clear_untraced(d, n, r, f, c, z, s);
+}
+void d3d_gl_clear(d3d_device *d, uint32_t n, uint32_t r, uint32_t f, uint32_t c, float z, uint32_t s)
+{ rhi_clear_selected(d, n, r, f, c, z, s); }
+static void rhi_run_target_configure(void *args)
+{
+    int mode = *(const int *)args;
+    rhi_bind_targets_untraced = mode == 1 ? rhi_gl_bind_targets_native : rhi_gl_bind_targets_legacy;
+    rhi_bind_targets = rhi_trace_enabled ? rhi_gl_bind_targets_traced : rhi_bind_targets_untraced;
+}
+void rhi_target_configure(int mode)
+{
+    rhi_postfx_configure(mode);
+    rhi_clear_untraced = mode == 1 ? rhi_clear_native : mode == 2 ? rhi_clear_compare : rhi_clear_legacy;
+    rhi_clear_selected = rhi_trace_enabled ? rhi_clear_traced : rhi_clear_untraced;
+    d3d_rt_call(rhi_run_target_configure, &mode, sizeof mode);
 }
 
 /* -------------------------------------------------------- blits and reads */
 static void gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, const uint32_t *dr, uint32_t filter)
 {
+    if (d3d_vk_active) { d3d_vk_blit(src, sr, dst, dr, filter); return; }
     raster_state_valid = 0;
     if (RDEV && tracing(RDEV)) {
         GLboolean cm[4];
@@ -1866,7 +2099,7 @@ static void gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, cons
     GLbitfield mask = depth ? (GL_DEPTH_BUFFER_BIT | (src->fmt->stencil ? GL_STENCIL_BUFFER_BIT : 0)) : GL_COLOR_BUFFER_BIT;
     glBlitFramebuffer((GLint)sr[0], (GLint)sr[1], (GLint)sr[2], (GLint)sr[3], (GLint)dr[0], (GLint)dr[1], (GLint)dr[2], (GLint)dr[3],
         mask, (!depth && filter >= 2) ? GL_LINEAR : GL_NEAREST);
-    GLenum e = glGetError();
+    GLenum e = (!probe_no_blit_error || (RDEV && tracing(RDEV))) ? glGetError() : GL_NO_ERROR;
     if (e) void_log("[gl] StretchRect %ux%u fmt %u -> %ux%u fmt %u error %04X", src->width, src->height, src->format,
         dst->width, dst->height, dst->format, e);
     if (RDEV && tracing(RDEV)) {
@@ -1885,6 +2118,7 @@ static void gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, cons
  * D3D rows, so the rect reads unchanged. Returns 0 if GL cannot read it. */
 static int gl_read_rgba(d3d_surface *s, const uint32_t *r, float *out)
 {
+    if (d3d_vk_active) return d3d_vk_read(s, r, out);
     if (!s->fmt || s->fmt->depth || !s->fmt->internal) return 0;
     if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
     glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
@@ -1914,6 +2148,8 @@ static int gl_read_rgba(d3d_surface *s, const uint32_t *r, float *out)
     d3d_swizzle_rgba(sw, out, (uint32_t)(w * h));
     return 1;
 }
+
+#include "rhi_copy.inc"
 
 typedef struct { d3d_surface *src, *dst; uint32_t sr[4], dr[4], filter; } blit_args;
 static void run_blit(void *args)
@@ -1972,14 +2208,16 @@ static void run_read_surface(void *args)
 
 void d3d_gl_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pitch)
 {
-    if (d3d_rt_executing()) { gl_read_surface(src, dst_mem, dst_pitch); return; }
+    if (d3d_rt_executing()) { gl_read_surface(src, dst_mem, dst_pitch);rhi_copy_read_observe(src,dst_mem,dst_pitch);return; }
     if (g_d3d_device) d3d_rt_sync_state(g_d3d_device);
     read_surface_args a = { src, dst_mem, dst_pitch };
     d3d_rt_sync(run_read_surface, &a);
+    rhi_copy_read_observe(src,dst_mem,dst_pitch);
 }
 
 static void gl_fill(d3d_surface *dst, const uint32_t *r, uint32_t color)
 {
+    if (d3d_vk_active) { d3d_vk_fill(dst, r, color); return; }
     raster_state_valid = 0;
     uint32_t scaled[4];
     d3d_surface *target = RDEV ? ui_surface(RDEV, dst) : dst;
@@ -2057,7 +2295,7 @@ void d3d_request_frame_dump(void) { dump_requested = 1; }
 static void gl_device_destroy(void)
 {
     raster_state_valid = 0;
-    glUseProgram(0);
+    rhi_gl_use_program(0);
     d3d_shader_reset();
     d3d_ff_reset();
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -2081,6 +2319,7 @@ static void gl_device_destroy(void)
     for (int i = 0; i < sampler_count; ++i) glDeleteSamplers(1, &sampler_cache[i].sampler);
     memset(sampler_cache, 0, sizeof sampler_cache);
     sampler_count = 0;
+    sampler_evict = 0;
     memset(unit_tex, 0, sizeof unit_tex);
     memset(unit_sampler, 0, sizeof unit_sampler);
     memset(unit_target, 0, sizeof unit_target);
@@ -2126,7 +2365,8 @@ void d3d_gl_frame_pace(void)
 {
     float fps = frame_limit;
     if (atomic_exchange(&pace_restart, 0)) frame_deadline_ns = 0;
-    if (!window_mode || !atomic_load(&surface_live) || fps <= 0.0f) {
+    int ready = d3d_vk_active ? void_android_render_ready() : window_mode && atomic_load(&surface_live);
+    if (!ready || fps <= 0.0f) {
         frame_deadline_ns = 0;
         return;
     }
@@ -2137,6 +2377,7 @@ void d3d_gl_frame_pace(void)
         frame_period_ns = period;
     }
     if (now < frame_deadline_ns) {
+        if (__builtin_expect(rhi_present_active && rhi_trace_enabled, 0)) rhi_present_event(RHI_PRESENT_WAITS, 1);
         struct timespec deadline = { (time_t)(frame_deadline_ns / 1000000000ull),
                                      (long)(frame_deadline_ns % 1000000000ull) };
         void_blocking_begin();
@@ -2157,10 +2398,24 @@ void d3d_gl_frame_pace(void)
 /* What the game's thread did meanwhile, as of its present (frame statistics). */
 static uint64_t present_game_cpu_ns;
 static uint64_t present_query_sleep_ns;
+extern void d3d_gles_query_log(uint32_t frame, uint32_t frames, uint64_t sleep_ns);
 static d3d_rt_stats_t present_game_stats;
 
-static void gl_present(d3d_device *dev)
+static int gl_swap_window(void)
 {
+    if (eglSwapBuffers(egl_display, egl_surface)) {
+        if (ut3_renderer_presented) ut3_renderer_presented();
+        return 1;
+    }
+    EGLint error = eglGetError();
+    if (error == EGL_CONTEXT_LOST && ut3_renderer_failed)
+        ut3_renderer_failed("eglSwapBuffers: EGL_CONTEXT_LOST (0x300E)", 1);
+    return 0;
+}
+
+static int gl_present_kernel(d3d_device *dev, const RhiPresentRecord *record)
+{
+    int presented = 0;
     gpu_profile_end(dev->frame);
     ring_frame_end();
     GLenum error = glGetError();
@@ -2200,15 +2455,23 @@ static void gl_present(d3d_device *dev)
                 (double)(rt->records - rt_start.records) / frames, (double)(rt->bytes - rt_start.bytes) / 1024.0 / frames);
         if (fps_start.tv_sec && frames)
             void_log("[gl] frame %u: %.1f fps; per frame %.1f ms wall, %.1f ms cpu, %.1f ms machine wait, %.0f draws, "
-                "%.1f ms swap; compact VB %.1f KiB/frame, %.1f calls/frame, %.1f KiB peak; sparse %llu draws %.1f MiB/frame saved",
+                "%.1f ms swap; compact VB %.1f KiB/frame, %.1f calls/frame, %.1f KiB peak; sparse %llu draws %.1f MiB/frame saved; ddisc=%.2f/frame",
                 dev->frame, frames / dt, 1000.0 * dt / frames, 1000.0 * game_cpu / frames,
                 (double)(wait - wait_start) / 1e6 / frames, (double)(draw_calls - draws_start) / frames,
                 (double)(swap_ns - swap_start_ns) / 1e6 / frames,
                 (double)vb_upload_bytes / 1024.0 / frames, (double)vb_upload_calls / frames,
                 (double)vb_upload_peak_bytes / 1024.0,
-                (unsigned long long)vb_sparse_calls, (double)vb_sparse_saved / (1024.0 * 1024.0) / frames);
+                (unsigned long long)vb_sparse_calls, (double)vb_sparse_saved / (1024.0 * 1024.0) / frames, (double)depth_discards / frames);
+        if (probe_any) {
+            void_log("[gl] probe frame %u: full clears %llu, invalidates %llu, present clears skipped %llu",
+                dev->frame, (unsigned long long)probe_full_clears, (unsigned long long)probe_invalidates,
+                (unsigned long long)probe_present_skips);
+            probe_full_clears = probe_invalidates = probe_present_skips = 0;
+        }
+        d3d_gles_query_log(dev->frame, fps_start.tv_sec ? frames : 0, present_query_sleep_ns);
         if (fps_start.tv_sec && frames) void_thunk_stats(frames);
         vb_upload_calls = vb_upload_bytes = vb_upload_peak_bytes = vb_sparse_calls = vb_sparse_saved = 0;
+        depth_discards = 0;
         draws_start = draw_calls;
         swap_start_ns = swap_ns;
         fps_start = now;
@@ -2244,7 +2507,7 @@ static void gl_present(d3d_device *dev)
         EGLint sw = 0, sh = 0;
         eglQuerySurface(egl_display, egl_surface, EGL_WIDTH, &sw);
         eglQuerySurface(egl_display, egl_surface, EGL_HEIGHT, &sh);
-        d3d_surface *bb = ui_surface(dev, dev->backbuffer);
+        d3d_surface *bb = ui_surface(dev, record ? record->backbuffer : dev->backbuffer);
         if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
         attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
@@ -2252,16 +2515,29 @@ static void gl_present(d3d_device *dev)
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearColor(0, 0, 0, 1);
-        glClear(GL_COLOR_BUFFER_BIT);
         /* Fit with the original aspect ratio; flip rows to the window's. */
         float scale = fminf((float)sw / (float)bb->width, (float)sh / (float)bb->height);
         int dw = (int)((float)bb->width * scale), dh = (int)((float)bb->height * scale);
         int dx = (sw - dw) / 2, dy = (sh - dh) / 2;
+        if (probe_present_overwrite) {
+            const GLenum aspect = GL_COLOR;
+            glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &aspect);
+            ++probe_invalidates;
+        }
+        if (probe_present_overwrite && sw > 0 && sh > 0 && dx == 0 && dy == 0 && dw == sw && dh == sh)
+            ++probe_present_skips;
+        else glClear(GL_COLOR_BUFFER_BIT);
         glBlitFramebuffer(0, 0, (GLint)bb->width, (GLint)bb->height, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
         /* Present hands off after the swap and frame state are committed. */
         struct timespec swap_start, swap_end;
         clock_gettime(CLOCK_MONOTONIC, &swap_start);
-        eglSwapBuffers(egl_display, egl_surface);
+        presented = gl_swap_window();
+        depth_discard_present(dev, record, presented);
+        if (presented) d3d_gles_query_flushed();
+        /* EGL swap implicitly flushes this context, including its ring fences. */
+        if (presented && gles_ring4 == 1)
+            for (unsigned i = 0; i < RING_MAX_SEGMENTS; ++i)
+                if (ring_fence[i]) ring_fence_flushed[i] = 1;
         clock_gettime(CLOCK_MONOTONIC, &swap_end);
         swap_ns += (uint64_t)(swap_end.tv_sec - swap_start.tv_sec) * 1000000000ull + (uint64_t)swap_end.tv_nsec -
                    (uint64_t)swap_start.tv_nsec;
@@ -2269,10 +2545,11 @@ static void gl_present(d3d_device *dev)
         dev->fbo_dirty = 1;
     } else {
         glFlush();
+        d3d_gles_query_flushed();
     }
     dev->fbo_dirty = 1;
     raster_state_valid = 0;
-    void_android_frame_presented();
+    if (!record || presented) void_android_frame_presented();
     if (gpu_begin_query) {
         static uint64_t last_wall, last_cpu, last_game, last_query, last_swap, last_draws;
         static d3d_rt_stats_t last_stats;
@@ -2293,9 +2570,19 @@ static void gl_present(d3d_device *dev)
         last_stats = present_game_stats;
     }
     void_perf_frame_end(dev->frame);
+    return presented;
 }
 
+static void gl_present(d3d_device *dev) { (void)gl_present_kernel(dev, NULL); }
+
 typedef struct { uint32_t frame; uint64_t game_cpu_ns, query_sleep_ns; d3d_rt_stats_t stats; } present_args;
+uint32_t rhi_present_window_serial(void)
+{
+    uint32_t serial; (void)void_android_window_current(&serial, 0); return serial;
+}
+
+static _Thread_local const RhiPresentRecord *rhi_present_candidate;
+static void rhi_present_observe_legacy(d3d_device *, const present_args *, uint32_t frames_ahead);
 
 static void run_present(void *args)
 {
@@ -2304,7 +2591,8 @@ static void run_present(void *args)
     present_game_cpu_ns = a->game_cpu_ns;
     present_query_sleep_ns = a->query_sleep_ns;
     present_game_stats = a->stats;
-    gl_present(RDEV);
+    if (d3d_vk_active) d3d_vk_present(RDEV);
+    else gl_present(RDEV);
     d3d_rt_mirror_frame(a->frame + 1);    /* the game counts on to the next frame */
     d3d_rt_frame_done();
 }
@@ -2313,7 +2601,7 @@ static void run_present(void *args)
  * at once; the game records the next while that one is drawn, never more. */
 void d3d_query_log(uint32_t frames);
 uint64_t d3d_query_sleep_ns(void);
-void d3d_gl_present(d3d_device *dev)
+static void d3d_gl_present_legacy(d3d_device *dev)
 {
     static uint32_t logged_frame;
     if (dev->frame - logged_frame >= 300) { d3d_query_log(dev->frame - logged_frame); logged_frame = dev->frame; }
@@ -2326,4 +2614,53 @@ void d3d_gl_present(d3d_device *dev)
     d3d_rt_call(run_present, &a, sizeof a);
     d3d_rt_flush();
     d3d_rt_frame_wait(1);
+}
+
+static void d3d_gl_present_checked(d3d_device *dev)
+{
+    static uint32_t logged_frame;
+    if (dev->frame - logged_frame >= 300) { d3d_query_log(dev->frame - logged_frame); logged_frame = dev->frame; }
+    struct timespec cpu;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
+    present_args a = { dev->frame, (uint64_t)cpu.tv_sec * 1000000000ull + (uint64_t)cpu.tv_nsec, d3d_query_sleep_ns(), { 0 } };
+    d3d_rt_stats(&a.stats);
+    d3d_rt_sync_state(dev);
+    d3d_rt_frame_queued();
+    d3d_rt_call(run_present, &a, sizeof a);
+    d3d_rt_flush();
+    if (__builtin_expect(rhi_present_candidate != NULL, 0)) rhi_present_observe_legacy(dev, &a, 1);
+    d3d_rt_frame_wait(1);
+}
+
+void d3d_gl_present(d3d_device *dev)
+{
+    if (rhi_present_active) rhi_present_route(dev);
+    else d3d_gl_present_legacy(dev);
+}
+
+#define RHI_VIEWPORT_BACKEND
+#include "rhi_viewport.inc"
+#undef RHI_VIEWPORT_BACKEND
+
+/* Literal VAs keep both indirect entries on the full-register ABI. Direct
+ * E0B360 calls additionally need the builder wrap described in port-RH17. */
+extern void __real_sub_00E0B360(void);
+static int rhi_ui_active;
+void (*rhi_ui_movie_tick_route)(int);
+void __wrap_sub_00E0B360(void)
+{
+    if (rhi_ui_active) rhi_ui_plane();
+    else __real_sub_00E0B360();
+}
+static void rhi_ui_unlock_entry(void) { rhi_ui_unlock(); }
+void rhi_ui_enable_trace(void)
+{ rhi_ui_movie_tick_route = rhi_ui_active && rhi_trace_enabled ? rhi_ui_movie_tick : NULL; }
+void rhi_ui_install(int mode)
+{
+    rhi_ui_active = mode == 1 || mode == 2;
+    rhi_ui_movie_tick_route = rhi_ui_active && rhi_trace_enabled ? rhi_ui_movie_tick : NULL;
+    if (!mode) return;
+    rhi_ui_configure(void_dispatch_find(0x00E0B360u), void_dispatch_find(0x01593460u));
+    void_dispatch_add(0x00E0B360u, __wrap_sub_00E0B360);
+    if (mode == 2) void_dispatch_add(0x01593460u, rhi_ui_unlock_entry);
 }

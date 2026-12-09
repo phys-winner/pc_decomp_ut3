@@ -9,6 +9,7 @@
 #include <assert.h>
 #include <unistd.h>
 #include "../android/host/d3d9_resource.c"
+#include "../android/host/rhi_constants.inc"
 
 void void_process_exit(uint32_t code, int detach) { (void)detach; _exit((int)code); }
 
@@ -166,27 +167,24 @@ static void shader_constants(void)
         d3d_rt_sync_state(d);
         d3d_rt_finish();
         uint32_t changed[] = { 1, 4, limit - 1 };
-        uint32_t expected[D3D_RT_DIRTY_WORDS] = { 0 }, summary = 0;
-        size_t base = pixel ? offsetof(d3d_state, ps_f) : offsetof(d3d_state, vs_f);
+        uint32_t expected[9] = { 0 };
         for (unsigned i = 0; i < sizeof changed / sizeof changed[0]; ++i) {
             /* Bitwise values include a NaN payload and negative zero. */
             MEM32(data + 16 * changed[i]) = i == 1 ? 0x7FC00001u : 0x80000000u;
-            uint32_t piece = (uint32_t)(base + 16 * changed[i]) / 64u;
-            expected[piece >> 5] |= 1u << (piece & 31u);
-            summary |= 1u << (piece >> 5);
+            expected[changed[i] >> 5] |= 1u << (changed[i] & 31u);
         }
         args[1] = 1; args[2] = data + 16; args[3] = limit - 1;
         assert(call(guest, slot, 4, args) == D3D_OK);
-        assert(!memcmp(expected, d3d_rt_dirty_bits, sizeof expected));
-        assert(d3d_rt_dirty_summary == summary);
+        assert(!memcmp(expected, d->constants->pending[pixel], sizeof expected));
+        assert(!d3d_rt_dirty_summary);
         d3d_rt_stats_t before, after;
         d3d_rt_stats(&before);
         d3d_rt_sync_state(d);
         d3d_rt_stats(&after);
-        assert(after.bytes - before.bytes <= 256);    /* three pieces, rather than the full register file */
+        assert(after.bytes - before.bytes <= 128);    /* three registers, rather than 64-byte pieces */
         d3d_rt_sync(compare_constants, d);
         assert(call(guest, slot, 4, args) == D3D_OK);
-        assert(!d3d_rt_dirty_summary);                /* an identical large upload sends nothing */
+        assert(!d3d_rt_dirty_summary && !rhi_constants_pending(d->constants)); /* identical upload sends nothing */
         args[1] = limit; args[2] = data; args[3] = 0;
         assert(call(guest, slot, 4, args) == D3D_OK && !d3d_rt_dirty_summary);
         args[3] = 1;

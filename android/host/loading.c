@@ -88,7 +88,13 @@ static int one_thread_rendering(void)
 
 void __wrap_sub_00C12290(void)
 {
-    if (!one_thread_rendering() || MEM32(GIS_THREADED_RENDERING)) { __real_sub_00C12290(); return; }
+    if (!one_thread_rendering() || MEM32(GIS_THREADED_RENDERING)) {
+        __real_sub_00C12290();
+        if (!one_thread_rendering())
+            void_log("[launch] UE3 StartRenderingThread returned: GIsThreadedRendering=%u GUseThreadedRendering=%u caller-guest-tid=%u",
+                MEM32(GIS_THREADED_RENDERING), MEM32(GUSE_THREADED_RENDERING), void_thread_id());
+        return;
+    }
     static int logged;
     if (!logged) { logged = 1; void_log("[loading] -onethread: no rendering thread for movies"); }
     MEM32(GUSE_THREADED_RENDERING) = 0;
@@ -202,6 +208,12 @@ static const uint8_t movie_playing_preimage[] = {
     0x1c,0x53,0x55,0x56,0x57,0xa1,0xe0,0x24,0xd3,0x01,0x33,0xc4,0x50,0x8d,0x44,0x24,
 };
 extern int void_d3d_scene_open __attribute__((weak));
+extern int rhi_viewport_scene_open(void) __attribute__((weak));
+static int loading_scene_open(void)
+{
+    return rhi_viewport_scene_open ? rhi_viewport_scene_open() :
+        (&void_d3d_scene_open && void_d3d_scene_open);
+}
 __attribute__((weak)) int void_android_render_ready(void) { return 1; }
 static void_fn movie_tick_original;
 static int movie_service_ready, movie_service_busy, movie_playing_now;
@@ -215,6 +227,8 @@ static uint64_t load_first_ns, load_gap_ns, load_busy_ns;
 /* For GameActivity.nativeMoviePlaying: a tap then skips instead of clicking the menu below. */
 int void_loading_movie_playing(void) { return __atomic_load_n(&movie_playing_now, __ATOMIC_ACQUIRE); }
 
+extern void (*rhi_ui_movie_tick_route)(int) __attribute__((weak));
+
 static void movie_tick_hook(void)
 {
     uint64_t now = void_monotonic_ns();
@@ -224,7 +238,9 @@ static void movie_tick_hook(void)
         load_ticks = 0;
     }
     movie_ticked_ns = now;
+    if (&rhi_ui_movie_tick_route && rhi_ui_movie_tick_route) rhi_ui_movie_tick_route(1);
     movie_tick_original();
+    if (&rhi_ui_movie_tick_route && rhi_ui_movie_tick_route) rhi_ui_movie_tick_route(0);
 }
 
 /* Game thread, machine owned, between guest calls: everything a caller may
@@ -236,7 +252,7 @@ static void movie_service(int loading)
     uint64_t now = void_monotonic_ns();
     uint32_t requested = void_input_movie_skips();
     int due = loading && now - movie_ticked_ns >= LOAD_TICK_NS && now - movie_asked_ns >= LOAD_TICK_NS &&
-              !(&void_d3d_scene_open && void_d3d_scene_open) && void_android_render_ready();
+              !loading_scene_open() && void_android_render_ready();
     if (loading && !due && requested == movie_skips_handled) return;
     if (loading) movie_asked_ns = now;
     uint32_t movie = MEM32(GFULLSCREEN_MOVIE);

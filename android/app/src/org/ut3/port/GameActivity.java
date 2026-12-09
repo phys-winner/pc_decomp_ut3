@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.AssetManager;
 import android.os.BatteryManager;
 import android.net.Uri;
 import android.os.Build;
@@ -29,13 +30,15 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.ut3.port.launcher.FpsOverlay;
 import org.ut3.port.launcher.Launch;
 
 public final class GameActivity extends Activity implements SurfaceHolder.Callback {
     private boolean nativeLoaded;
     private static boolean crashHandlerInstalled;
     static native void nativeSurface(Surface surface);
-    static native int nativeStart(String userdata, String renderer, boolean fixedSeed, int renderWidth, int renderHeight, int executionMode);
+    static native int nativeStart(String userdata, String renderer, boolean fixedSeed, int renderWidth,
+                                  int renderHeight, int executionMode, AssetManager assets);
     static native int nativePostfx(boolean fsr1, boolean antialias);
     static native int nativeStatus();
     static native void nativePause(boolean paused);
@@ -51,8 +54,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native void nativeSkipMovie();
     /** Whether the engine shows a full-screen movie (startup, loading, campaign). */
     static native boolean nativeMoviePlaying();
-    /** The game's rumble for the gamepad: left motor speed in the high 16 bits, right in the low, 0-65535. */
-    static native int nativeRumble();
+    /** Bit 32 mutes the gamepad. Bits 16-31 and 0-15 are the original left and right motor speeds. */
+    static native long nativeRumble();
     static native boolean nativeTouchStick(float x, float y, long context);
     /** The physical gamepad's XINPUT_GAMEPAD (sticks up positive, triggers 0-255): the game's
      *  controller 0 during play. True while play shows it. */
@@ -76,11 +79,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native long nativeFrameTimes(int[] intervalsUs);
     /** "GL_RENDERER\nGL_VERSION" of the OpenGL ES renderer once its context exists, else "\n". */
     static native String nativeGpuStrings();
+    /** "driver\nreason" when the selected Vulkan mode could not start and OpenGL ES runs instead, else "". */
+    /** True once after the game asked for hardware OpenAL (EAX) on an Android version below 10. */
+    static native boolean nativeOpenAlRefused();
+    private AlertDialog openAlDialog;
+    /** The game's language code (INT, RUS, ...) of this start. */
+    private String gameLanguage = "INT";
 
     private final Handler handler = new Handler();
     private TextView status;
     private GameControls controls;
     private PortPreferences portPreferences;
+    private File preferencesRoot;
     private final ExecutorService settingsIO = Executors.newSingleThreadExecutor();
     private boolean settingsRefreshPending;
     private boolean surfaceReady, started;
@@ -92,12 +102,16 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private Launch launch;
     private FrameLayout root;
     private FpsOverlay fpsOverlay;
+    /** The activity the native renderer failure reaches (onRendererFailed has no instance). */
+    private static java.lang.ref.WeakReference<GameActivity> current = new java.lang.ref.WeakReference<>(null);
     private TouchLayoutEditor layoutEditor;
     private boolean inputPrompted;
+    private boolean externalInput;
 
     void showLayoutEditor(GameControls view) {
         closeLayoutEditor();
         layoutEditor=new TouchLayoutEditor(this,view,"RUS".equals(portPreferences.getString("language","INT")));
+        if (Build.VERSION.SDK_INT >= 26) layoutEditor.setDefaultFocusHighlightEnabled(false);
         int width=Math.min(root.getWidth(),Math.round(330*getResources().getDisplayMetrics().density));
         FrameLayout.LayoutParams params=new FrameLayout.LayoutParams(width,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL);
         root.addView(layoutEditor,params);
@@ -105,11 +119,19 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     void refreshLayoutEditor() { if(layoutEditor!=null)layoutEditor.refresh(); }
     void closeLayoutEditor() { if(layoutEditor!=null){root.removeView(layoutEditor);layoutEditor=null;} }
 
+    private void refreshExternalInput() {
+        boolean attached=GameControls.externalInputAttached();
+        if(attached!=externalInput) {
+            externalInput=attached;
+            inputPrompted=false;
+        }
+    }
+
     private void offerTouchVisibility() {
-        if(inputPrompted)return;
+        if(inputPrompted||!hasWindowFocus())return;
         inputPrompted=true;
         if(portPreferences.getBoolean("touchInputPromptDisabled",false))return;
-        boolean external=GameControls.externalInputAttached(),shown=portPreferences.getBoolean("touchVisible",true);
+        boolean external=externalInput,shown=portPreferences.getBoolean("touchVisible",true);
         if(external!=shown)return;
         controls.release();
         AlertDialog.Builder prompt=new AlertDialog.Builder(this,android.R.style.Theme_Material_Light_Dialog_Alert);
@@ -125,8 +147,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 "Геймпад или клавиатура с мышью не обнаружены. Показать экранное управление?",
                 "Kein Controller oder Tastatur mit Maus gefunden. Bildschirmtasten anzeigen?","Nie wykryto kontrolera ani klawiatury i myszy. Pokazać przyciski?"))
             .setView(remember).setNegativeButton(android.R.string.cancel,null)
-            .setPositiveButton(android.R.string.ok,(dialog,which)->{
-                portPreferences.put("touchVisible",!external);nativeControlsVisible(!external);controls.reloadSettings();
+            .setPositiveButton(external?say("Hide controls","Скрыть кнопки","Tasten ausblenden","Ukryj przyciski"):
+                say("Show controls","Показать кнопки","Tasten anzeigen","Pokaż przyciski"),(dialog,which)->{
+                // UnrealScript owns the shared settings file while the game runs.
+                if(external==externalInput)nativeControlsVisible(!external);
             })
             .setOnDismissListener(dialog->{portPreferences.put("touchInputPromptDisabled",remember.isChecked());savePortSettings(null);}).show();
     }
@@ -277,6 +301,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         @Override public void run() {
             if (!started) return;
             refreshPortSettings();
+            if (nativeOpenAlRefused()) announceOpenAlUnsupported();
             if (powerTicks++ % 60 == 0) updatePowerSnapshot();
             int result = nativeStatus();
             if (result == Integer.MAX_VALUE) {
@@ -302,6 +327,35 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             handler.postDelayed(this, 500);
         }
     };
+
+    /** The selected renderer could not start or lost its GPU device (host/rhi_vulkan.c ut3_renderer_failed through
+     *  host/android_main.c, on the render thread). No other renderer takes over (owner's decision, 24 November 2026;
+     *  the former Vulkan -> OpenGL ES fallback with a toast is gone): the launcher opens and offers its next renderer,
+     *  and this process ends. The native record (`recorded`) carries the time since the first frame the renderer
+     *  presented, which the status poll learns later: it is kept, and Launch.rendererFailed, which writes the record
+     *  from this side's first frame, runs only when the native one is missing. Under the crash monitor
+     *  (GameWatchActivity) the start ends with RESULT_OK and code 0: a renderer failure is no crash report. */
+    private static void onRendererFailed(String reason, boolean deviceLost, boolean recorded) {
+        GameActivity activity = current.get();
+        android.util.Log.e("UT3", "renderer failure (" + (deviceLost ? "GPU device lost" : "did not start") + "): " + reason);
+        if (activity == null) return;
+        if (!recorded && activity.launch != null) activity.launch.rendererFailed(reason, deviceLost);
+        if (activity.getIntent().getBooleanExtra("crash.watched", false))
+            activity.setResult(RESULT_OK, new Intent().putExtra("crash.exitCode", 0));
+        if (activity.launch != null) Launch.openLauncher(activity, activity.launch.distribution());
+        activity.finish();
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /** OpenAL (AAudio / EAX) needs Android 10: the game's settings refused to switch it on, or a saved
+     *  choice of it was opened as Generic Software. In the game's language, one dialog at a time. */
+    private void announceOpenAlUnsupported() {
+        if (isFinishing() || (openAlDialog != null && openAlDialog.isShowing())) return;
+        String message = GameSettings.openAlUnsupported(gameLanguage, Build.VERSION.RELEASE);
+        android.util.Log.w("UT3", "OpenAL (EAX): " + message);
+        openAlDialog = new AlertDialog.Builder(this).setTitle("OpenAL (AAudio / EAX)").setMessage(message)
+            .setPositiveButton("RUS".equals(gameLanguage) ? "ОК" : "OK", null).show();
+    }
 
     private void updatePowerSnapshot() {
         Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
@@ -330,9 +384,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     /* A gamepad that goes away mid-press sends no further edges. */
     private final android.hardware.input.InputManager.InputDeviceListener gamepads =
         new android.hardware.input.InputManager.InputDeviceListener() {
-            @Override public void onInputDeviceAdded(int id) {}
-            @Override public void onInputDeviceChanged(int id) {}
+            @Override public void onInputDeviceAdded(int id) { refreshExternalInput(); }
+            @Override public void onInputDeviceChanged(int id) { refreshExternalInput(); }
             @Override public void onInputDeviceRemoved(int id) {
+                refreshExternalInput();
                 if (controls != null) controls.releaseGamepad(GameControls.gamepadAttached());
             }
         };
@@ -353,6 +408,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         /* The launcher's crash monitor option: GameWatchActivity, in a second process that stays for the
            whole game, starts the game and shows the reason after a crash. Off, the game starts here. */
         if (!getIntent().getBooleanExtra("crash.watched", false) && crashMonitorWanted()) {
@@ -363,30 +419,47 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         setResult(RESULT_OK);
+        current = new java.lang.ref.WeakReference<>(this);
         if (!crashHandlerInstalled) {
             Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
             Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
                 try {
                     java.io.StringWriter text = new java.io.StringWriter();
                     error.printStackTrace(new java.io.PrintWriter(text));
-                    CrashReport.write(new File(getExternalFilesDir(null), "userdata/ut3-crash.txt"),
+                    CrashReport.write(new File(UserData.directory(this), "ut3-crash.txt"),
                         "Java crash on " + thread.getName() + ":\n" + text);
                 } catch (Throwable storageError) { android.util.Log.e("UT3", "Java crash journal", storageError); }
                 if (previous != null) previous.uncaughtException(thread, error);
             });
             crashHandlerInstalled = true;
         }
-        System.loadLibrary("ut3");
-        nativeLoaded = true;
+        /* Before the engine library: a start that dies while loading it is then already tied to this
+           distribution, renderer and process in the launcher's crash record. */
         try {
             launch = Launch.attach(this);
         } catch (RuntimeException noLauncher) {
             android.util.Log.w("UT3", "launcher: " + noLauncher);
         }
+        try {
+            System.loadLibrary("ut3");
+        } catch (UnsatisfiedLinkError error) {
+            String message = say("The game library could not be loaded: ", "Не удалось загрузить библиотеку игры: ",
+                "Die Spielbibliothek konnte nicht geladen werden: ", "Nie udało się wczytać biblioteki gry: ") + error.getMessage();
+            android.util.Log.e("UT3", message);
+            if (launch != null) launch.failed(message);
+            new AlertDialog.Builder(this).setTitle("Unreal Tournament 3").setMessage(message)
+                .setPositiveButton(say("Close", "Закрыть", "Schließen", "Zamknij"), (dialog, which) -> {
+                    if (launch != null) Launch.openLauncher(this, launch.distribution());
+                    finish();
+                }).setCancelable(false).show();
+            return;
+        }
+        nativeLoaded = true;
         attachArchive();
         try {
             PortCrypto.init(getExternalFilesDir(null));
-            portPreferences = new PortPreferences(getExternalFilesDir(null));
+            preferencesRoot = UserData.prepare(this);
+            portPreferences = new PortPreferences(preferencesRoot);
         }
         catch (IOException error) {
             if (launch != null) launch.failed(error.getMessage());
@@ -411,20 +484,25 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         WindowManager.LayoutParams windowOptions = getWindow().getAttributes();
         windowOptions.preferredRefreshRate = fpsLimit();
-        windowOptions.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        if (Build.VERSION.SDK_INT >= 28)
+            windowOptions.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(windowOptions);
         immersive();
         /* Target SDK 36+: the system's back is no longer a key or onBackPressed() on Android 16+. */
         if (Build.VERSION.SDK_INT >= 33)
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
         root = new FrameLayout(this);
+        if (Build.VERSION.SDK_INT >= 26) root.setDefaultFocusHighlightEnabled(false);
         SurfaceView surface = new SurfaceView(this);
+        if (Build.VERSION.SDK_INT >= 26) surface.setDefaultFocusHighlightEnabled(false);
         surface.getHolder().addCallback(this);
         root.addView(surface);
         controls = new GameControls(this);
+        if (Build.VERSION.SDK_INT >= 26) controls.setDefaultFocusHighlightEnabled(false);
         controls.setSettingsAction(this::openPortSettings);
         root.addView(controls);
         status = new TextView(this);
+        if (Build.VERSION.SDK_INT >= 26) status.setDefaultFocusHighlightEnabled(false);
         status.setTextColor(0xFFFFFFFF);
         status.setBackgroundColor(0xC0000000);
         status.setTextSize(18);
@@ -440,14 +518,21 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             }
         });
         setContentView(root);
-        String requested = getIntent().getStringExtra("renderer");
-        if ("gles".equals(requested) || "dxvk".equals(requested) || "dxvk-turnip".equals(requested)) {
-            renderer = requested;
-        } else {
-            String saved = portPreferences.getString("renderer", "gles");
-            renderer = "dxvk".equals(saved) || "dxvk-turnip".equals(saved) ? saved : "gles";
-            startIfReady();
-        }
+        String requested = currentRenderer(getIntent().getStringExtra("renderer"));
+        if (!supportedRenderer(requested)) requested = currentRenderer(portPreferences.getString("renderer", "gles"));
+        renderer = supportedRenderer(requested) ? requested : "gles";
+        startIfReady();
+    }
+
+    /** The DXVK modes left the port (24 November 2026): a setting that still names one selects the native
+     *  Vulkan renderer on the same driver, as the launcher's "aliases" do. */
+    private static String currentRenderer(String renderer) {
+        return "dxvk".equals(renderer) ? "vulkan" : "dxvk-turnip".equals(renderer) ? "vulkan-turnip" : renderer;
+    }
+
+    private static boolean supportedRenderer(String renderer) {
+        return "gles".equals(renderer) || "vulkan".equals(renderer) || "vulkan-turnip".equals(renderer) ||
+            "vulkan-panvk".equals(renderer);
     }
 
     private void startIfReady() {
@@ -469,13 +554,21 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 "Spieldaten nicht gefunden: %s.", "Nie znaleziono danych gry: %s."), game));
             return;
         }
-        File external = getExternalFilesDir(null);
-        if (external == null) {
-            refuse(say("The app's storage is unavailable.", "Хранилище приложения недоступно.",
-                "Der Speicher der App ist nicht verfügbar.", "Pamięć aplikacji jest niedostępna."));
+        File userdata;
+        try {
+            File root = UserData.prepare(this);
+            if (!root.equals(preferencesRoot)) {
+                portPreferences = new PortPreferences(root);
+                preferencesRoot = root;
+                controls.requestSettingsReload();
+            }
+            userdata = new File(root, "userdata");
+        }
+        catch (IOException error) {
+            refuse(say("UT3 storage is unavailable: ", "Хранилище UT3 недоступно: ",
+                "UT3-Speicher nicht verfügbar: ", "Pamięć UT3 jest niedostępna: ") + error.getMessage());
             return;
         }
-        File userdata = new File(external, "userdata");
         if (!userdata.isDirectory() && !userdata.mkdirs()) {
             refuse(say("Could not create the userdata folder.", "Не удалось создать папку userdata.",
                 "Der Ordner userdata konnte nicht angelegt werden.", "Nie udało się utworzyć folderu userdata."));
@@ -483,56 +576,58 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
         int renderWidth, renderHeight;
         try {
-            if (portPreferences.getString("language", null) == null) {
-                portPreferences.put("language", GameSettings.defaultLanguage(game, java.util.Locale.getDefault()));
-                portPreferences.save();
-                controls.requestSettingsReload();
-            }
+            String preferred = portPreferences.getString("language", null);
+            String language = GameSettings.languageForLaunch(game, preferred, java.util.Locale.getDefault());
             if ("dxvk-turnip".equals(renderer)) {
                 File debug = new File(userdata, "tu-debug.txt");
                 if (!debug.exists() && !debug.createNewFile()) throw new IOException("Cannot create driver diagnostics file");
             }
-            /* The display's resolution: the render scale lowers only the 3D scene, never the interface. */
-            renderHeight = displayHeight;
-            renderWidth = GameSettings.renderWidth(displayWidth, displayHeight, renderHeight);
             File engine = new File(userdata, "Documents/My Games/Unreal Tournament 3/UTGame/Config/UTEngine.ini");
-            GameSettings.prepare(engine, game, renderWidth, renderHeight, fpsLimit(), portPreferences.getString("language", "INT"),
-                renderer);
-            String language = portPreferences.getString("language", "INT");
+            int[] resolution = GameSettings.renderSize(engine, displayWidth, displayHeight);
+            renderWidth = resolution[0];
+            renderHeight = resolution[1];
+            GameSettings.prepare(engine, game, renderWidth, renderHeight, fpsLimit(), language, renderer);
             String options = "INT".equals(language) ? "AndroidPortOptions.ini" : "AndroidPortOptions-" + language + ".ini";
-            GameSettings.prepareNativeUi(engine, game, userdata,
-                asset("AndroidPort.u"), GameSettings.displayOptions(new String(asset(options), StandardCharsets.UTF_8), displayRates()));
+            gameLanguage = language;
+            GameSettings.prepareNativeUi(engine, game, userdata, asset("AndroidPort.u"),
+                GameSettings.displayOptions(new String(asset(options), StandardCharsets.UTF_8), displayRates(),
+                    GameSettings.openAlSupported(userdata, Build.VERSION.SDK_INT)));
+            if (!language.equals(preferred)) {
+                portPreferences.put("language", language);
+                portPreferences.save();
+                controls.requestSettingsReload();
+            }
         } catch (IOException | IllegalArgumentException error) {
             refuse(say("Could not prepare the game's settings: ", "Не удалось подготовить настройки игры: ",
                 "Die Spieleinstellungen konnten nicht vorbereitet werden: ", "Nie udało się przygotować ustawień gry: ") + error.getMessage());
             return;
         }
+        int fps = fpsLimit();
         int error = nativePostfx(portPreferences.getBoolean("fsr1",false),portPreferences.getBoolean("antialias",false));
-        if (error == 0) error = nativeConfigure(fpsLimit(), getIntent().getIntExtra("queryWaitUs", 0),
+        if (error == 0) error = nativeConfigure(fps, getIntent().getIntExtra("queryWaitUs", 0),
             getIntent().getIntExtra("precacheWaitUs", 50), getIntent().getBooleanExtra("benchmark", false));
         if (error == 0) error = nativeStart(userdata.getAbsolutePath(), renderer, getIntent().getBooleanExtra("fixedSeed", false), renderWidth, renderHeight,
-            portPreferences.getInt("executionMode", 0) == 1 ? 1 : 0);
+            portPreferences.getInt("executionMode", 0) == 1 ? 1 : 0, getAssets());
         if (error != 0) {
             refuse(say("Could not start the game thread: ", "Не удалось запустить игровой поток: ",
                 "Der Spiel-Thread konnte nicht gestartet werden: ", "Nie udało się uruchomić wątku gry: ") + error);
             return;
         }
         started = true;
-        /* The launcher's FPS counter (1: DXVK's fps and frametimes items, 2: with the system lines), the
-           same overlay with every renderer. DXVK's own HUD stays available through userdata/dxvk.conf. */
-        String counter = android.system.Os.getenv("PORT_OPTION_FPS_COUNTER");
-        if ("1".equals(counter) || "2".equals(counter)) {
-            SystemInfo system = "2".equals(counter) ? new SystemInfo(this, renderer, displayWidth, displayHeight, fpsLimit(),
-                getDisplay() != null ? getDisplay().getRefreshRate() : 0) : null;
-            fpsOverlay = new FpsOverlay(this, FpsCounter.hudScale(getResources().getDisplayMetrics().density),
-                GameActivity::nativeFrameTimes, system);
+        // DXVK's own HUD is also available through userdata/dxvk.conf.
+        fpsOverlay = FpsOverlay.create(this, android.system.Os.getenv("PORT_OPTION_FPS_COUNTER"),
+            GameActivity::nativeFrameTimes, () -> renderer, () -> fps, GameActivity::nativeGpuStrings);
+        if (fpsOverlay != null) {
+            if (Build.VERSION.SDK_INT >= 26) fpsOverlay.setDefaultFocusHighlightEnabled(false);
             root.addView(fpsOverlay, 1, new FrameLayout.LayoutParams(-1, -1));
             fpsOverlay.start();
         }
         if (launch != null) launch.starting();
         status.setClickable(false);
+        String backend = "vulkan-turnip".equals(renderer) ? "Vulkan (Turnip)" : "vulkan-panvk".equals(renderer) ? "Vulkan (PanVK)" :
+            "vulkan".equals(renderer) ? "Vulkan" : renderer.startsWith("dxvk") ? "DXVK (Vulkan)" : "OpenGL ES";
         status.setText(say("Loading Unreal Tournament 3 — ", "Загрузка Unreal Tournament 3 — ", "Unreal Tournament 3 wird geladen — ",
-            "Wczytywanie Unreal Tournament 3 — ") + (renderer.startsWith("dxvk") ? "DXVK (Vulkan)" : "OpenGL ES") + "…");
+            "Wczytywanie Unreal Tournament 3 — ") + backend + "…");
         handler.post(progress);
     }
 
@@ -557,6 +652,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         super.onResume();
         if (portPreferences != null) {
             ((android.hardware.input.InputManager) getSystemService(INPUT_SERVICE)).registerInputDeviceListener(gamepads, handler);
+            refreshExternalInput();
             if (lanLock != null && !lanLock.isHeld()) lanLock.acquire();
             updatePowerSnapshot(); nativePause(false); startIfReady();
         }

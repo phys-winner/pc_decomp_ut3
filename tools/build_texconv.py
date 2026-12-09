@@ -11,7 +11,7 @@ OUT = ROOT / 'build/texconv'
 SDK = Path(os.environ.get('ANDROID_SDK_ROOT', Path.home() / 'AppData/Local/Android/Sdk'))
 CXX = Path(os.environ.get('ANDROID_NDK_HOME', SDK / 'ndk/27.2.12479018')) / 'toolchains/llvm/prebuilt/windows-x86_64/bin/clang++.exe'
 ASTC = ['-DASTCENC_NEON=1', '-DASTCENC_SVE=0', '-DASTCENC_SSE=0', '-DASTCENC_AVX=0', '-DASTCENC_POPCNT=0', '-DASTCENC_F16C=0']
-FLAGS = ['--target=aarch64-linux-android29', '-O2', '-fPIC', '-fvisibility=hidden', '-ffunction-sections', '-fdata-sections',
+FLAGS = ['--target=aarch64-linux-android26', '-O2', '-fPIC', '-fvisibility=hidden', '-ffunction-sections', '-fdata-sections',
          '-std=c++17', '-ffile-prefix-map=' + str(ROOT) + '=.']
 
 

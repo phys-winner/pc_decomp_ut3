@@ -300,6 +300,8 @@ uint32_t void_window_thread(uint32_t hwnd);
 void void_window_client_size(uint32_t hwnd, int *w, int *h);
 /* APK physical display size, retained across surface loss; absent in the shell. */
 int void_android_display_size(int *w, int *h);
+/* Adds up to six distinct Android-sized modes after the caller's existing modes. */
+unsigned void_d3d_add_android_modes(uint32_t sizes[][2], unsigned count, uint32_t limit);
 int void_android_render_ready(void);
 uint64_t void_audio_pause_state(void); /* Low bit paused, upper bits lifecycle generation. */
 uint32_t void_send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);

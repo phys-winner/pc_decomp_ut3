@@ -1,7 +1,8 @@
-"""Build the local Android UT3 launcher; game assets remain under /sdcard/UT3."""
+"""Build the local Android UT3 launcher and bundle prepared shader archives."""
 import argparse
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -11,14 +12,17 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from build_android import native_dependencies, sha
+import zlib
+from build_android import LAUNCHER, elf_has_tls, native_dependencies, sha
 
 ROOT = Path(__file__).resolve().parents[1]
-# The launcher base: PORT_LAUNCHER, else android/launcher (vendored, or a git submodule), else a checkout
-# beside this project.
-LAUNCHER = next((path for path in (Path(os.environ["PORT_LAUNCHER"]) if os.environ.get("PORT_LAUNCHER") else None,
-                                   ROOT / "android/launcher", ROOT.parent / "launcher")
-                 if path is not None and (path / "tools/launcher.py").is_file()), None)
+# Pinned prebuilt drivers with ELF thread-local storage, which Bionic loads from Android 10 (API 29): they
+# belong to renderer modes that port.json limits by their own "minSdk". Everything else in the APK,
+# OpenAL Soft included (rebuilt for API 26), must load on the manifest's minSdkVersion.
+API29_LIBRARIES = ("libut3_turnip.so", "libvulkan_panfrost.so")
+SHADER_ARCHIVES = {"stock-shaders.utsl": b"UT3GLSL1", "stock-shaders.utsp": b"UT3SPRV3"}
+SHADER_ARCHIVE_DEFLATE = 1
+SHADER_ENTRY = struct.Struct("<QIIII")
 
 
 def run(*args):
@@ -29,6 +33,59 @@ def strip_for_apk(source, target, strip):
     if source.resolve() == target.resolve():
         raise ValueError("Keep the unstripped library for offline symbols")
     run(strip, "--strip-unneeded", "-o", target, source)
+
+
+def shader_archive_receipts(directory):
+    receipts = {}
+    for name, magic in SHADER_ARCHIVES.items():
+        path = directory / name
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            header = stream.read(16)
+        if len(header) < 16 or size > 0xFFFFFFFF:
+            raise ValueError(f"Invalid shader archive size: {path}")
+        signature, entries, reserved = struct.unpack("<8sII", header)
+        if signature != magic or reserved or not entries or 16 + SHADER_ENTRY.size * entries > size:
+            raise ValueError(f"Invalid shader archive header: {path}")
+        receipts[name] = {"entries": entries, "bytes": size, "sha256": sha(path)}
+    return receipts
+
+
+def pack_shader_archive(source, target, receipt):
+    with source.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as raw:
+        if hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
+            raise ValueError(f"Shader archive changed during APK packaging: {source}")
+        count = receipt["entries"]
+        table_end = 16 + count * SHADER_ENTRY.size
+        index = bytearray(table_end - 16)
+        previous = ()
+        stored = {}
+        with target.open("wb") as packed:
+            packed.write(struct.pack("<8sII", raw[:8], count, SHADER_ARCHIVE_DEFLATE))
+            packed.seek(table_end)
+            for i, (key, shader_bytes, variant, offset, size) in enumerate(SHADER_ENTRY.iter_unpack(raw[16:table_end])):
+                order = key, shader_bytes, variant
+                if offset < table_end or offset % 4 or size < 24 or offset + size > len(raw) or order <= previous:
+                    raise ValueError(f"Invalid entry {i} in shader archive: {source}")
+                previous = order
+                record = raw[offset:offset + size]
+                digest = hashlib.sha256(record).digest()
+                shared = stored.get(digest)
+                if shared and size == shared[1] and record == raw[shared[0]:shared[0] + size]:
+                    packed_offset, packed_size = shared[2:]
+                else:
+                    packed_offset = packed.tell()
+                    encoded = zlib.compress(record, 6)
+                    packed.write(struct.pack("<I", size))
+                    packed.write(encoded)
+                    packed.write(bytes((-packed.tell()) % 4))
+                    packed_size = 4 + len(encoded)
+                    stored[digest] = offset, size, packed_offset, packed_size
+                SHADER_ENTRY.pack_into(index, i * SHADER_ENTRY.size, key, shader_bytes, variant, packed_offset, packed_size)
+            packed.seek(16)
+            packed.write(index)
+    return {"entries": count, "bytes": target.stat().st_size, "sha256": sha(target),
+            "compression": "per-record zlib", "source_bytes": receipt["bytes"], "source_sha256": receipt["sha256"]}
 
 
 # The launcher lists assets/native-licenses by file name: name each text after its component.
@@ -45,6 +102,7 @@ LICENSE_TITLES = {
     "adrenotools.BSD-2-Clause.txt": "adrenotools.txt",
     "linkernsbypass.BSD-2-Clause.txt": "linkernsbypass.txt",
     "Turnip-LICENSE-NOTE.txt": "Mesa Turnip.txt",
+    "PanVK-NOTICE.txt": "Mesa PanVK.txt",
 }
 # Generic file names of a component's own folder (reference/<folder>/<name>).
 FOLDER_LICENSE_TITLES = {
@@ -56,13 +114,22 @@ FOLDER_LICENSE_TITLES = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, help="Use an already built libut3.so")
+    parser.add_argument("--shader-archive-dir", type=Path,
+                        help="Bundle both stock shader archives from this directory (default build/shader-library, when prepared)")
     parser.add_argument("--output", type=Path, default=ROOT / "build/apk/ut3.apk")
     args = parser.parse_args()
+    shader_dir = args.shader_archive_dir or ROOT / "build/shader-library"
+    source_archives = {}
+    if args.shader_archive_dir or any((shader_dir / name).exists() for name in SHADER_ARCHIVES):
+        try:
+            source_archives = shader_archive_receipts(shader_dir)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     sdk = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", sdk / "ndk/27.2.12479018"))
     strip = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip.exe"
-    tools = sdk / "build-tools/36.0.0"
-    android = sdk / "platforms/android-37.0/android.jar"
+    tools = sdk / "build-tools/37.0.0"
+    android = sdk / "platforms/android-37.2/android.jar"
     java = Path(os.environ["JAVA_HOME"]) / "bin"
     library = args.library or ROOT / "build/android/libut3.so"
     if not args.library:
@@ -117,6 +184,8 @@ def main():
         parser.error("AndroidPort script package or sources changed during compilation")
     with tempfile.TemporaryDirectory(prefix="ut3-apk-", dir=out.parent) as temporary:
         stage = Path(temporary)
+        shader_archives = {name: pack_shader_archive(shader_dir / name, stage / name, info)
+                           for name, info in source_archives.items()}
         packaged_library = stage / "libut3.so"
         strip_for_apk(library, packaged_library, strip)
         packaged_library_sha = sha(packaged_library)
@@ -154,8 +223,19 @@ def main():
         import launcher as port_launcher
         prepared = port_launcher.prepare(ROOT / "android/port.json", ROOT / "android/app/AndroidManifest.xml", stage / "launcher")
         shutil.copytree(Path(prepared["assets"]) / "launcher", assets / "launcher")
+        renderers = json.loads((ROOT / "android/port.json").read_text(encoding="utf-8"))["distributions"][0]["renderers"]
         # The launcher's Vulkan driver check (process :probe) behind the DXVK modes.
-        probe = port_launcher.build_probe(stage / "probe", prepared["package"]) if prepared["probe"] else None
+        manifest_text = Path(prepared["manifest"]).read_text(encoding="utf-8")
+        min_sdk = int(port_launcher.manifest_attribute(manifest_text, "android:minSdkVersion"))
+        probe = port_launcher.build_probe(stage / "probe", prepared["package"], api=min_sdk) if prepared["probe"] else None
+        if min_sdk < 29:
+            # Android 8-9 refuse a library with ELF TLS; say so here and not on the player's phone.
+            checked = {"libut3.so": packaged_library, **runtime}
+            if probe is not None:
+                checked[probe.name] = probe
+            blocked = sorted(name for name, path in checked.items() if name not in API29_LIBRARIES and elf_has_tls(path))
+            if blocked:
+                parser.error(f"minSdkVersion {min_sdk}, but these libraries have a PT_TLS segment (API 29+): {', '.join(blocked)}")
         resources = stage / "resources.zip"
         run(tools / "aapt2.exe", "compile", "--dir", ROOT / "android/app/res", "-o", resources)
         run(tools / "aapt2.exe", "link", "-I", android, "--manifest", prepared["manifest"],
@@ -163,24 +243,41 @@ def main():
         sources = sorted((ROOT / "android/app/src").rglob("*.java")) + [Path(p) for p in prepared["sources"]]
         run(java / "javac.exe", "--release", "8", "-encoding", "UTF-8", "-cp", android, "-d", classes, *sources)
         run(java / "java.exe", "-cp", tools / "lib/d8.jar", "com.android.tools.r8.D8",
-            "--lib", android, "--min-api", "30", "--output", dex, *sorted(classes.rglob("*.class")))
+            "--lib", android, "--min-api", min_sdk, "--output", dex, *sorted(classes.rglob("*.class")))
         unsigned = stage / "unsigned.apk"
         shutil.copy2(stage / "base.apk", unsigned)
         with zipfile.ZipFile(unsigned, "a", zipfile.ZIP_DEFLATED) as apk:
             apk.write(dex / "classes.dex", "classes.dex")
+            for name in shader_archives:
+                apk.write(stage / name, "assets/" + name, compress_type=zipfile.ZIP_STORED)
             apk.write(packaged_library, "lib/arm64-v8a/libut3.so")
             for name, source in sorted(runtime.items()):
                 apk.write(source, "lib/arm64-v8a/" + name)
             if probe is not None:
                 apk.write(probe, "lib/arm64-v8a/" + probe.name)
             probe_sha = hashlib.sha256(probe.read_bytes()).hexdigest() if probe is not None else None
-        run(tools / "zipalign.exe", "-f", "-P", "16", "4", unsigned, stage / "aligned.apk")
+        # The mapped shader index contains 64-bit values.
+        alignment = "8" if shader_archives else "4"
+        run(tools / "zipalign.exe", "-f", "-P", "16", alignment, unsigned, stage / "aligned.apk")
         run(java / "java.exe", "-jar", signer, "sign", *sign, "--out", out, stage / "aligned.apk")
         run(java / "java.exe", "-jar", signer, "verify", "--verbose", out)
         run(tools / "zipalign.exe", "-c", "-P", "16", "4", out)
+        with zipfile.ZipFile(out) as apk, out.open("rb") as raw:
+            for name, expected in shader_archives.items():
+                entry = apk.getinfo("assets/" + name)
+                # The local ZIP header ends with the lengths of the name and extra fields.
+                raw.seek(entry.header_offset + 26)
+                name_bytes, extra_bytes = struct.unpack("<HH", raw.read(4))
+                offset = entry.header_offset + 30 + name_bytes + extra_bytes
+                if offset % 8:
+                    raise ValueError(f"Packaged shader archive is not 8-byte aligned: {name}")
+                with apk.open(entry) as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if entry.compress_type != zipfile.ZIP_STORED or entry.file_size != expected["bytes"] or digest != expected["sha256"]:
+                    raise ValueError(f"Packaged shader archive differs from its input: {name}")
     if any(sha(path) != digest for path, digest in pinned.items()):
         raise ValueError("Native dependencies changed during APK packaging")
-    receipt = {"apk": str(out), "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
+    receipt = {"apk": str(out), "sha256": sha(out),
                "library": str(library), "library_sha256": hashlib.sha256(data).hexdigest(),
                "packaged_library_sha256": packaged_library_sha,
                "library_bytes": len(data), "packaged_library_bytes": packaged_library_size,
@@ -188,8 +285,9 @@ def main():
                "package": "org.ut3.port", "native_dependencies": native_pins,
                "signer_certificate_sha256": certificate_sha or "debug keystore build/android/debug.keystore",
                "native_settings_package_sha256": script_receipt["sha256"],
-               "renderers": ["gles", "dxvk", "dxvk-turnip"], "audio": "OpenAL Soft / Oboe AAudio",
-               "launcher": {"package": prepared["package"], "commit": port_launcher.git_commit(LAUNCHER),
+               "shader_archives": shader_archives,
+               "min_sdk": min_sdk, "renderers": renderers, "audio": "OpenAL Soft / Oboe AAudio",
+               "launcher": {"package": prepared["package"], "base": str(LAUNCHER), "commit": port_launcher.git_commit(LAUNCHER),
                             "probe_sha256": probe_sha},
                "gameplay": "NOT YET VERIFIED"}
     out.with_suffix(".json").write_text(json.dumps(receipt, indent=2) + "\n")

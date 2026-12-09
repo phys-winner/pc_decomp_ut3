@@ -14,15 +14,22 @@ Unreal Tournament 3. Unreal Tournament 3 and its content belong to their respect
 
 ## Status and features
 
-Current version: **0.5-dev** (versionCode 9). The versionCode also counts internal test builds.
+Current version: **0.6-dev** (versionCode 10). The versionCode also counts internal test builds.
 
 - The original game code runs as statically recompiled native code; the PE images it was recompiled from are
   made at start from the game's own `Binaries` (relocated to the port's bases, size and CRC-32 checked). The
   Visual C++ 2005 runtime the game's DLLs import is built into the port.
-- Renderers: **OpenGL ES 3.2** (the port's Direct3D 9 on GLES, every device), **DXVK** on the system Vulkan 1.3
-  driver, and **DXVK on Mesa Turnip** for Adreno 6xx/7xx, with the bundled Turnip build or **your own driver
-  package** (an adrenotools ZIP with `meta.json`, or the driver `.so`). A driver check in a separate process tells
-  which renderer can run on the device.
+- Renderers: **OpenGL ES 3.2** and the port's native **Vulkan** renderer (Vulkan 1.0 or newer) on the system
+  driver, on **Mesa Turnip** (Adreno 6xx/7xx, Android 11+) or on **Mesa PanVK** (Mali, Android 11+, 4 KiB pages):
+  the bundled driver or an imported one (an adrenotools ZIP with `meta.json`, or the driver `.so`). The game loads
+  the external driver through the same loader as the launcher's driver check and refuses another driver that
+  answers in its place; an old system Vulkan does not block Turnip or PanVK. A Vulkan mode that cannot start
+  falls back to OpenGL ES and says so on screen. OpenGL ES is the default. The earlier DXVK modes are gone:
+  a saved choice of one selects the native Vulkan renderer on the same driver.
+- The native renderers run shaders translated on the PC and shipped in the APK (`stock-shaders.utsl` GLSL ES,
+  `stock-shaders.utsp` SPIR-V): `tools/check_shader_archives.py` checks that they cover every Direct3D 9 program
+  of the game's cooked packages. A shader outside them (a mod's material, the port's own screen-space helper)
+  is translated on the device and named in `ut3.log`.
 - GLES rendering runs on a dedicated thread by default, with CPU core selection, asynchronous GPU query
   polling, streaming uploads and shader program prelinking. Program binaries are cached with driver-change
   invalidation; DXVK pipeline caches distinguish drivers and retain the current and newest other cache for
@@ -37,13 +44,16 @@ Current version: **0.5-dev** (versionCode 9). The versionCode also counts intern
 - Launcher: game files from a folder or a ZIP archive (a ZIP stored without compression plays in place), languages
   (English, Russian, German, Polish), update checks through GitHub releases, cleanup of unused files.
 - Touch controls with an analog stick, swipe look, weapon bar selection, vehicle profiles, an editable layout and
-  an optional gyroscope; physical gamepads as XInput controller 0 with the original bindings and rumble.
+  an optional gyroscope; physical gamepads as XInput controller 0 with the original bindings.
+  **Settings → Android → Device vibration** enables the Android device's vibration by default.
+  **Settings → Input → Controller Vibration** controls the gamepad's motors separately.
 - Optional ASTC/ETC2 texture conversion in the launcher, with an undo action and runtime DXT decoding for
   cache misses and modded textures, including games played directly from a stored ZIP. The launcher shows
   the scan while it runs and offers retry after a read failure. Original game packages are retained.
 - Drag, resize and hide individual touch controls; floating or fixed movement stick, movement while holding
-  left fire, swipe/tap weapon selection and separate weapon bar/wheel sizes. Global touch visibility includes
-  a startup suggestion based on connected input devices and a “don't ask again” choice.
+  left fire, swipe/tap weapon selection and separate weapon bar/wheel sizes. **Settings → Android → Show
+  on-screen controls** toggles the full touch layout. The game also offers to hide or show it in menus after
+  a controller or keyboard and mouse connect or disconnect, with a “don't ask again” choice.
   Hold the on-screen Pause button to open the layout editor; a short tap opens the original pause menu.
 - Hor+ widescreen camera, HUD and menu scaling including button callouts, tabs, game modes and map lists;
   an `ANDROID` tab in the original settings menu. Touching an option preserves the list's scroll position.
@@ -56,8 +66,10 @@ Current version: **0.5-dev** (versionCode 9). The versionCode also counts intern
   Tabs and bottom action buttons have taller touch targets, with gaps assigned to the nearest button.
   Long tab captions fit their width; the Android page's button caption uses the selected localization.
   Seat switching is hidden in one-seat vehicles; its wheel shows available seats and permitted bot swaps.
-- The first start uses an installed localization matching the system language, with English as fallback;
-  the FPS selector lists the display's supported refresh rates at its current resolution.
+- The first start uses an installed localization matching the system language, with English as fallback.
+  **Settings → Android → Game language** changes it on the next start. If the selected translation is missing
+  from newly imported game files, the game starts in English when its English files are available.
+  The FPS selector lists the display's supported refresh rates at its current resolution.
 - The in-game Android settings support English, Russian, Czech, German, Spanish, French, Hungarian,
   Italian and Polish. Weapon-button swipes and weapon-bar swipes can be configured separately.
 - Every finger turns the camera by its own movement: a held Fire button (also a phone's shoulder trigger
@@ -65,7 +77,8 @@ Current version: **0.5-dev** (versionCode 9). The versionCode also counts intern
   Crouch turns the camera too, so the thumb that fired or jumped keeps aiming.
 - LAN games between the PC game and the port, both ways.
 - OpenSpy service and authentication compatibility, adapted from `mods/fix_mp/dinput8.dll` to the pinned Steam
-  executable. The original login/profile menu is available; an OpenSpy account is needed for online play.
+  executable. With automatic online sign-in off, the game starts in the main menu with the offline profile.
+  The main menu's lower-right controls open the original account menu. Online play requires an OpenSpy account.
 - Profile writes before sign-in are rejected, so startup defaults cannot overwrite saved settings or campaign
   progress. ZIP installations create physical save directories beneath virtual archive parents as needed.
 - Bink movies with sound (intro, loading, campaign), skippable by tap or gamepad.
@@ -92,7 +105,10 @@ Current version: **0.5-dev** (versionCode 9). The versionCode also counts intern
   Android's available exit trace/tombstone.
 
 Known limitations: a stable 60 FPS at the display's native resolution is not reached on the tested phones;
-the port needs Android 11 or newer on 64-bit ARM. OpenSpy endpoint initialization, protocol boundaries and an
+the port needs Android 8.0 or newer on 64-bit ARM (Turnip and PanVK: Android 11). **OpenAL (AAudio / EAX)**
+needs Android 10: below it the option cannot be switched on (an attempt shows the Android version and the
+requirement) and the game plays through **Generic Software**, OpenAL Soft's software mixer over AAudio
+without EAX/EFX effects. OpenSpy endpoint initialization, protocol boundaries and an
 authenticated Internet match on the Ural BTFA server have been checked. Account creation and every server/mod
 combination have not been verified.
 
@@ -111,7 +127,7 @@ driver, and render-thread core selection needs a two-cluster device comparison.
 - The Microsoft Visual C++ 2005 runtime 8.0.50727.9680 in `C:\Windows\WinSxS` (`msvcr80.dll`, `msvcp80.dll`;
   their hashes are pinned in `config/modules.json`). The recompiler reads them there.
 - Python 3.12 or newer with the packages of `requirements.txt`.
-- Android SDK with build-tools 36.0.0, platform android-37.0, CMake 3.22.1 and NDK 27.2.12479018; a JDK 17 or newer.
+- Android SDK with build-tools 37.0.0, platform android-37.2, CMake 4.1.2 and NDK 27.2.12479018; a JDK 17 or newer.
 
 ## Build the APK
 
@@ -136,13 +152,31 @@ python tools/build_apk.py --library build/android/libut3.so --output build/apk/u
 ```
 
 `build_android.py` first stages the pinned native runtimes: OpenAL Soft with Oboe (`reference/audio-runtime`),
-DXVK (`reference/dxvk-runtime`; the port's bridge is compiled from `android/dxvk`) and libadrenotools with the
-bundled Turnip driver (`reference/adrenotools`, `reference/turnip-android`). Every prebuilt library is pinned by
+libadrenotools with the
+bundled Turnip driver (`reference/adrenotools`, `reference/turnip-android`) and the PanVK driver
+(`reference/panvk-android`). The host is compiled and linked for Android 8.0 (API 26) with emulated
+thread-local storage; the build and the packager stop if a library that must load there has an ELF TLS segment.
+The launcher base is the checkout beside the project (`../launcher`), else `android/launcher`; `PORT_LAUNCHER`
+overrides both, and the game's Vulkan loader and crash marker are compiled from the same base. Every prebuilt library is pinned by
 SHA-256 in the `dependencies-*.json` files; `tools/build_dxvk.py --rebuild` and `tools/build_native_audio.py
 --rebuild` rebuild DXVK and OpenAL from upstream sources at the pinned revisions.
 
 `tools/build_postfx_shaders.py` regenerates the checked-in Shader Model 3 FSR1/FXAA kernels using
 Windows' D3DCompiler.
+
+To bundle the stock shader library, prepare both archives from the local game's SM3 reference cache
+before running `build_apk.py`.
+
+```powershell
+python tools/extract_sm3_corpus.py "path/to/RefShaderCache-PC-D3D-SM3.upk" --unique --output build/shader-library/stock-sm3.bin
+python tools/build_shader_library.py build/shader-library/stock-sm3.bin --format gles --output build/shader-library/stock-shaders.utsl
+python tools/build_shader_library.py build/shader-library/stock-sm3.bin --format spirv --output build/shader-library/stock-shaders.utsp
+```
+
+The APK builder compresses shader records individually and stores each indexed archive as a mappable
+asset. GLES and native Vulkan decompress the records they request. Use `--shader-archive-dir` to
+package a pair prepared elsewhere. A valid archive in the game's userdata directory takes
+precedence over the copy in the APK.
 
 To prepare the PhysX Mod Pack without running its MSI installer:
 
@@ -403,20 +437,35 @@ ordinary builds.
 
 ## Install and supply the game
 
-1. Install the APK (Android 11+, arm64-v8a) and open **Unreal Tournament 3**; the launcher starts.
+1. Install the APK (Android 8.0+, arm64-v8a) and open **Unreal Tournament 3**; the launcher starts.
 2. Copy the `Binaries`, `Engine` and `UTGame` folders of the Steam installation to the phone, for example to
    `/sdcard/UT3/game`, or pack them into a ZIP. In the launcher choose **Folder…** or **ZIP archive…**. A ZIP whose
    files are stored without compression (7-Zip: compression level *Store*) can be played straight from the archive.
 3. Choose a renderer. On Adreno 6xx/7xx, **DXVK (Turnip)** can use your own Turnip driver: **Own driver…** takes an
    adrenotools driver package or the driver `.so`; the driver check then runs for it, and **Use the port's driver**
    goes back to the bundled one.
-4. **Play**. The game's settings, saves and logs are in `Android/data/org.ut3.port/files/userdata`.
+4. **Play**. The game's settings, saves and logs are in `/sdcard/UT3/userdata`.
+   On the first start with storage access, the port copies missing files from
+   `Android/data/org.ut3.port/files/userdata`, preserves existing destination files and keeps the originals.
+   A `.public-storage-v1` marker records successful migration; later starts do not copy the old profile again.
+   An interrupted migration retries on the next start. Without storage access the app-owned folder remains
+   available; migration waits until access is granted.
+
+The launcher's **CPU: fast-core pool fallback** option has **Off**, **Auto** and **Always use the fast-core pool**
+modes. Auto is the default on HyperOS; elsewhere it is off. After 30 scheduler corrections within 10 seconds,
+Auto switches from the prime CPU tier to a pool of fast cores for the rest of the process. The pool excludes
+the slowest CPU tier, tracks offline cores and allowed maximum clocks, and keeps CPUs within 70% of the fastest
+eligible clock. If pinning the pool fails, it restores Android's original mask once and stops retrying.
+Restart the game after changing the option; a saved choice takes precedence over the HyperOS default.
 
 The launcher's **Textures** card can create an ASTC or ETC2 cache for game folders or a ZIP played in place.
 Stored ZIP entries are read through the same index and descriptor as the game, including archives opened
 by Android's document picker; extracted sidecar files take precedence. The cache is
 `UTGame/port-textures.tvt`; conversion requires additional storage and preserves the original packages.
-It is used by the GLES renderer. DXVK uses the device's native BC texture support. Missing or changed DXT
+It is used by the GLES renderer and by the native Vulkan renderer when the driver does not sample DXT (BC)
+blocks; a Vulkan driver that samples them (Turnip, for example) gets the game's own blocks and the cache is
+left alone. DXVK uses the device's native BC texture support. The game's packages hold DXT1 and DXT5 textures,
+linear and sRGB (`tools/texture_formats.py` counts them). Missing or changed DXT
 data is always accepted through the ordinary loader, including partial texture updates made by mods.
 The cache stores original mip data so such updates also retain previously uploaded levels and cube faces.
 
@@ -450,6 +499,8 @@ python -m unittest tests.test_text_dialog tests.test_weapon_gestures tests.test_
 python -m unittest tests.test_dxvk_query_pools tests.test_fps_counter
 python tools/check_texture_cache.py --device DEVICE_SERIAL --game /sdcard/UT3/texture-qa
 python android/launcher/tests/run_tests.py     # the launcher base
+python tools/check_shader_archives.py GAME_DIR --apk build/apk/ut3.apk   # shipped shaders cover the game's
+python tools/texture_formats.py GAME_DIR       # texture formats of the cooked packages
 ```
 
 Several other tests in `tests/` run native fixtures on a phone over adb; they read the device from the

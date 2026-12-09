@@ -3,14 +3,19 @@
     python tests/run_tests.py
 
 1. LauncherSelfcheck (Java): archives, import plans and jobs, the stored-archive index, discovery,
-   cleanup and the text table, against fixtures written here (compiled against the newest
-   android.jar of the SDK; only plain-Java code runs).
+   cleanup, HyperOS detection and the text table, against fixtures written here (compiled against
+   the newest android.jar of the SDK; only plain-Java code runs); test_hyperos: the HyperOS tip.
 2. native/zipmount.c against the index the Java check wrote (zig cc or a system C compiler), and a
    warning-free NDK compile for Android when the NDK is installed.
 3. tools/launcher.py: every example port.json validates, sources render into a game's package and
    the manifest markers expand.
+4. test_renderer_failure: the renderer failure policy (native/replacements/renderer_failure.h on the PC and
+   for aarch64/armv7, the record round trip, the window rule, the next renderer, the launcher's offer);
+   test_texture_selection: the green "all supported" line and selective texture conversion.
 """
 import json
+import io
+import lzma
 import os
 from pathlib import Path
 import random
@@ -23,8 +28,19 @@ import tempfile
 import zipfile
 import zlib
 import test_group_ui
-import test_play_button
 import test_diagnostics
+import test_shared_folders
+import test_play_button
+import test_launch_handoff
+import test_touch_refresh
+import test_file_scan
+import test_renderer_hook
+import test_gog_nomedia
+import test_recents
+import test_driver_download
+import test_hyperos
+import test_renderer_failure
+import test_texture_selection
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -141,6 +157,11 @@ def native_checks(folder):
         subprocess.run([*compiler, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-o", str(exe),
                         str(ROOT / "tests/zipmount_test.c"), str(ROOT / "native/zipmount.c")], check=True)
         ok &= subprocess.run([str(exe), "stored.zip", "stored.zmi"], cwd=folder).returncode == 0
+        if os.name != "nt" or Path(compiler[0]).stem == "zig":
+            frame_test = folder / ("frame_times_test.exe" if os.name == "nt" else "frame_times_test")
+            subprocess.run([*compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", "-o", str(frame_test),
+                            str(ROOT / "tests/frame_times_test.c")], check=True)
+            ok &= subprocess.run([str(frame_test)]).returncode == 0
     else:
         print("skipped: no C compiler for the zipmount test")
     ndk = sorted((sdk() / "ndk").glob("*"))
@@ -176,10 +197,32 @@ def tool_checks(folder):
 </manifest>
 """, encoding="utf-8")
     result = launcher.prepare(ROOT / "examples/homm5.port.json", manifest, folder / "prepared")
+    no_hud = json.loads((Path(result["assets"]) / "launcher/port.json").read_text(encoding="utf-8"))
+    assert all(o["key"] != "fps_counter" for o in no_hud.get("options", []))
+    hud = dict(spec, app=dict(spec["app"], performanceHud=True))
+    hud_path = folder / "port-with-hud.json"
+    hud_path.write_text(json.dumps(hud), encoding="utf-8")
+    built = launcher.prepare(hud_path, manifest, folder / "prepared-hud")
+    asset = Path(built["assets"]) / "launcher/port.json"
+    options = json.loads(asset.read_text(encoding="utf-8"))["options"]
+    assert [o for o in options if o["key"] == "fps_counter"] == [launcher.FPS_COUNTER]
+    assert launcher.FPS_COUNTER["default"] == "0"
+    assert any(Path(p).name == "FpsOverlay.java" for p in built["sources"])
+    legacy_option = dict(launcher.FPS_COUNTER, default="1")
+    options = hud.get("options", [])
+    hud_path.write_text(json.dumps(dict(hud, options=[*options, legacy_option])), encoding="utf-8")
+    launcher.prepare(hud_path, manifest, folder / "prepared-hud")
+    assert json.loads(asset.read_text(encoding="utf-8"))["options"] == [*options, legacy_option]
     text = Path(result["manifest"]).read_text(encoding="utf-8")
     assert result["package"] == "org.example.port.launcher", result["package"]
     assert 'android:name="org.example.port.launcher.LauncherActivity"' in text
     assert text.count("android.permission.INTERNET") == 1, "a permission the game declares is not repeated"
+    offline_spec = dict(spec, app=dict(spec["app"], updates=False, github=""))
+    no_internet = manifest.read_text(encoding="utf-8").replace(
+        '  <uses-permission android:name="android.permission.INTERNET" />\n', "")
+    drivers_manifest = launcher.expand_manifest(no_internet, offline_spec, result["package"])
+    assert drivers_manifest.count("android.permission.INTERNET") == 1, \
+        "Turnip downloads need network access even when port updates are disabled"
     assert "<!-- launcher:" not in text and "<queries>" in text
     assert 'android:name="org.example.port.launcher.Probe"' in text and 'android:process=":probe"' in text, \
         "a port with DXVK modes gets the driver check in its own process"
@@ -211,6 +254,49 @@ def tool_checks(folder):
         except launcher.SpecError:
             pass
     launcher.validate(dict(spec, app=dict(spec["app"], licenses=["LICENSE.txt", {"path": "native-licenses/", "title": "Native"}])))
+    launcher.validate(dict(spec, textures=dict(spec.get("textures", {}),
+        astcFormats=["ASTC_6x6", "ASTC_6x6_SRGB", "EAC_R11", "EAC_RG11_SNORM", "ETC2_RGB", "ETC2_RGBA"])))
+    for key, wrong in (("astcFormats", ["EAC_R11_SRGB"]), ("astcFormats", ["ASTC_6x6_SFLOAT"]),
+                       ("astcFormats", ["BC1_RGBA"]), ("etc2Formats", ["ASTC_4x4"])):
+        try:
+            launcher.validate(dict(spec, textures=dict(spec.get("textures", {}), **{key: wrong})))
+            raise AssertionError(key + " must refuse " + repr(wrong))
+        except launcher.SpecError as failure:
+            assert "textures." + key in str(failure), str(failure)
+    # "probe": "version": a kind vulkan mode of the port's own renderer, checked for its Vulkan version only.
+    own = {"id": "own", "kind": "vulkan", "title": "Vulkan", "vulkan": "1.1", "probe": "version"}
+    def with_mode(mode):
+        return dict(spec, renderers=dict(spec["renderers"], modes=spec["renderers"]["modes"] + [mode]))
+    launcher.validate(with_mode(own))
+    launcher.validate(with_mode(dict(own, needsBC=True)))
+    launcher.validate(with_mode(dict(own, id="explicit", probe="dxvk", vulkan="1.3")))
+    # "aliases": earlier ids of a renamed mode; never another mode's id or alias.
+    launcher.validate(with_mode(dict(own, id="vulkan-own", aliases=["native_vulkan", "own_old"])))
+    first = spec["renderers"]["modes"][0]["id"]
+    for bad in (dict(own, aliases="native_vulkan"), dict(own, aliases=[""]), dict(own, aliases=[first])):
+        try:
+            launcher.validate(with_mode(bad))
+            raise AssertionError("aliases must be rejected: " + repr(bad["aliases"]))
+        except launcher.SpecError as failure:
+            assert "aliases" in str(failure), failure
+    # The port's own Vulkan renderer on Turnip or PanVK is checked by version as well.
+    launcher.validate(with_mode(dict(own, id="own_turnip", kind="turnip", driver="libturnip.so")))
+    launcher.validate(with_mode(dict(own, id="own_panvk", kind="panvk", driver="libvulkan_panfrost.so")))
+    without_version = dict(own)
+    without_version.pop("vulkan")
+    panvk_without_version = dict(own, id="pan", kind="panvk", driver="libvulkan_panfrost.so")
+    panvk_without_version.pop("vulkan")
+    panvk_without_version.pop("probe")
+    for wrong, why in ((with_mode(dict(own, probe="vulkan13")), "an unknown probe"),
+                       (with_mode(dict(own, kind="gles")), "the version check on an OpenGL ES mode"),
+                       (with_mode(dict(own, kind="panvk")), "a PanVK mode without its driver"),
+                       (with_mode(panvk_without_version), "a PanVK mode without its Vulkan version"),
+                       (with_mode(without_version), "the version check without its Vulkan version")):
+        try:
+            launcher.validate(wrong)
+            raise AssertionError(why + " must be refused")
+        except launcher.SpecError:
+            pass
     memory_option = dict(key="large_address_aware", type="bool", default="0", defaultMinRamGiB=5, arm64Only=True)
     launcher.validate(dict(spec, options=[memory_option]))
     for change in ({"defaultMinRamGiB": -1}, {"defaultMinRamGiB": 5.5}, {"defaultMinRamGiB": True},
@@ -220,8 +306,94 @@ def tool_checks(folder):
             raise AssertionError("invalid RAM default must be refused: " + repr(change))
         except launcher.SpecError:
             pass
+    # Device-dependent defaults ("defaultWhen"): known detectors, values of the option only.
+    fight_option = dict(key="core_fight", type="choice", default="off",
+                        defaultWhen=[{"os": "hyperos", "value": "auto"}],
+                        choices=[{"value": "off"}, {"value": "auto"}, {"value": "pool"}])
+    launcher.validate(dict(spec, options=[fight_option]))
+    launcher.validate(dict(spec, options=[dict(key="hint_switch", type="bool", default="0",
+                                               defaultWhen=[{"os": "hyperos", "value": "1"}])]))
+    for change in ({"defaultWhen": []}, {"defaultWhen": {"os": "hyperos", "value": "auto"}},
+                   {"defaultWhen": [{"os": "samsung", "value": "auto"}]},
+                   {"defaultWhen": [{"os": "hyperos", "value": "fast"}]},
+                   {"defaultWhen": [{"os": "hyperos"}]},
+                   {"defaultWhen": [{"os": "hyperos", "value": "auto", "extra": 1}]},
+                   {"type": "text", "choices": None}):
+        try:
+            launcher.validate(dict(spec, options=[dict(fight_option, **change)]))
+            raise AssertionError("invalid defaultWhen must be refused: " + repr(change))
+        except launcher.SpecError:
+            pass
+    # A renderer mode behind a bool option ("option") and a bool option's one-time question ("offer").
+    switch = dict(key="native_renderer", type="bool", default="0", offer={"en": "Turn it on?", "ru": "Включить?"})
+    launcher.validate(dict(with_mode(dict(own, option="native_renderer")), options=[switch]))
+    for wrong, why in ((dict(with_mode(dict(own, option="missing")), options=[switch]), "a mode behind an unknown option"),
+                       (dict(with_mode(dict(own, option="native_renderer")), options=[dict(key="native_renderer", type="text", default="")]),
+                        "a mode behind a text option"),
+                       (dict(spec, options=[dict(switch, type="choice", choices=[{"value": "a"}])]), "an offer on a choice option"),
+                       (dict(spec, options=[dict(switch, offer=7)]), "an offer that is no text")):
+        try:
+            launcher.validate(wrong)
+            raise AssertionError(why + " must be refused")
+        except launcher.SpecError:
+            pass
+    def content_spec(folders):
+        distributions = [dict(d) for d in spec["distributions"]]
+        distributions[0]["parts"] = [dict(p) for p in distributions[0]["parts"]]
+        distributions[0]["parts"][0]["userFolders"] = folders
+        return dict(spec, distributions=distributions)
+    launcher.validate(content_spec({"UserMODs": {"en": "Mods", "ru": "Моды"}, "Maps": None, "nested/content": None}))
+    for folders in (None, [], {"": None}, {"../outside": None}, {"/outside": None}, {"C:/outside": None},
+                    {"Maps/../outside": None}, {"Maps//nested": None}, {"Maps\\nested": None}, {"Maps\n": None},
+                    {"UserMODs": None, "usermods": None}, {"Maps": 1}, {"Maps": {}}, {1: None}):
+        try:
+            launcher.validate(content_spec(folders))
+            raise AssertionError("invalid user content directory must be refused: " + repr(folders))
+        except launcher.SpecError:
+            pass
+    launcher.validate(dict(spec, folders=[dict(path="{storage}/Downloads", title={"en": "Mods", "ru": "Моды"})]))
+    for folders in (None, {}, [None], [dict(path="{private}/../escape", title="Bad")],
+                    [dict(path="/absolute", title="Bad")], [dict(path="{storage}/mods\n", title="Bad")]):
+        try:
+            launcher.validate(dict(spec, folders=folders))
+            raise AssertionError("invalid content folder must be refused: " + repr(folders))
+        except launcher.SpecError:
+            pass
     print("tools: port.json validation, sources and manifest expansion work")
     return True
+
+
+def asset_checks(folder):
+    sys.path.insert(0, str(ROOT / "tools"))
+    import shader_apk
+    import texture_inventory
+    shader = b"DXBC" + bytes(16) + struct.pack("<IIII", 1, 48, 1, 36) + b"SHDR" + struct.pack("<II", 4, 0x50)
+    assert shader_apk.has_shader(io.BytesIO(shader), len(shader))
+    assert not shader_apk.has_shader(io.BytesIO(shader[:-1]), len(shader) - 1)
+    native = folder / "shaders.bin"
+    native.write_bytes(b"native shader data including a DXBC diagnostic")
+    nested = io.BytesIO()
+    with zipfile.ZipFile(nested, "w") as z:
+        z.writestr("guest.dll.xz", lzma.compress(b"MZ" + shader))
+    apk = folder / "shaders.apk"
+    with zipfile.ZipFile(apk, "w") as z:
+        z.write(native, "assets/shaders.bin")
+        z.writestr("assets/modules.zip", nested.getvalue())
+    assets = [("assets/shaders.bin", native)]
+    assert shader_apk.check(apk, assets) == ["Direct3D shader: assets/modules.zip!/guest.dll.xz!xz"]
+    assert not shader_apk.check(apk, assets, allow_dxbc=True)
+    native.write_bytes(b"different")
+    assert shader_apk.check(apk, assets, allow_dxbc=True) == ["Shader asset differs from build output: assets/shaders.bin"]
+    dds = bytearray(148)
+    dds[:4] = b"DDS "
+    struct.pack_into("<I", dds, 4, 124)
+    struct.pack_into("<I", dds, 80, 4)
+    dds[84:88] = b"DX10"
+    for number, expected in ((84, "BC5_SNORM"), (94, "BC6H_TYPELESS"), (96, "BC6H_SFLOAT"), (99, "BC7_SRGB")):
+        struct.pack_into("<I", dds, 128, number)
+        assert texture_inventory.format_name(dds) == expected
+    assert texture_inventory.format_name(dds[:128]) == "truncated DX10 header"
+    print("PASS nested APK/XZ shader validation, source hashes, DDS signed, HDR and sRGB formats")
 
 
 def main():
@@ -229,11 +401,23 @@ def main():
         folder = Path(temporary)
         fixtures(folder)
         ok = java_checks(folder)
+        ok &= test_hyperos.check(ROOT, folder)
+        ok &= test_driver_download.check(ROOT, folder)
         ok &= test_group_ui.check(ROOT, folder)
         ok &= test_diagnostics.check(ROOT, folder)
+        ok &= test_shared_folders.check(ROOT, folder)
         ok &= test_play_button.check(ROOT, folder)
+        ok &= test_launch_handoff.check(ROOT, folder)
+        ok &= test_recents.check(ROOT, folder)
+        ok &= test_touch_refresh.check(ROOT, folder)
+        ok &= test_file_scan.check(ROOT, folder)
+        ok &= test_renderer_hook.check(ROOT, folder)
+        ok &= test_gog_nomedia.check(ROOT, folder)
+        ok &= test_renderer_failure.check(ROOT, folder)
+        ok &= test_texture_selection.check(ROOT, folder)
         ok &= native_checks(folder)
         ok &= tool_checks(folder)
+        asset_checks(folder)
     print("ALL PASSED" if ok else "FAILURES")
     sys.exit(0 if ok else 1)
 

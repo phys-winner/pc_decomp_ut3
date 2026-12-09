@@ -14,6 +14,7 @@
 #include "../android/host/collision_native.c"
 #include "../android/host/crt_native.c"
 #include "../android/host/particle_native.c"
+#include "../android/host/physx_native.c"
 #include <assert.h>
 #include <sys/mman.h>
 
@@ -415,11 +416,72 @@ static void shader_cases(void)
     }
 }
 
+/* The original property copy reaches the same host CRT implementation through its import thunk. */
+void sub_012890DE(void) { crt_copy(NULL); }
+
+static void leaf_cases(void)
+{
+    static const float finite[] = { -5.0f, -2.0f, -0.0f, 0.0f, 1.0f, 2.0f, 5.0f };
+    const uint32_t self = ARENA + 0xD000u;
+    collision_mode = core_mode = native_mode = 1;
+    for (unsigned i = 0; i < 10000; ++i) {
+        reset(self, 1, 7);
+        const float left = finite[random_u32() % 7], right = finite[random_u32() % 7];
+        const float z = finite[random_u32() % 7];
+        g_xmm[0].f32[0] = i % 11 ? left : NAN;
+        g_xmm[1].f32[0] = i % 13 ? right : NAN;
+        MEMF(g_esp + 12) = i % 17 ? z : NAN;
+        void_regs before = {0}, native = {0}, original = {0};
+        void_regs_save(&before);
+        __wrap_sub_01156340(); void_regs_save(&native);
+        void_regs_load(&before);
+        __real_sub_01156340(); void_regs_save(&original);
+        assert(!memcmp(&native, &original, sizeof native));
+
+        void_regs_load(&before);
+        MEMF(g_esp + 4) = z;
+        MEMF(g_esp + 8) = finite[random_u32() % 7];
+        MEMF(g_esp + 16) = finite[random_u32() % 7];
+        __wrap_sub_011562C0(); void_regs_save(&native);
+        void_regs_load(&before);
+        __real_sub_011562C0(); void_regs_save(&original);
+        assert(!memcmp(&native, &original, sizeof native));
+
+        void_regs_load(&before);
+        MEMF(g_esp + 4) = left;
+        MEMF(g_esp + 8) = right;
+        MEMF(self + 0x34) = finite[random_u32() % 7];
+        MEMF(self + 0x38) = i % 19 ? z : NAN;
+        __wrap_sub_1E21D930(); void_regs_save(&native);
+        void_regs_load(&before);
+        __real_sub_1E21D930(); void_regs_save(&original);
+        if (memcmp(&native, &original, sizeof native)) {
+            fprintf(stderr, "PhysX predicate %g %g bounds %g %g: eax %u/%u cmp %d/%d flags %x,%x,%x/%x,%x,%x\n",
+                    left, right, MEMF(self + 0x34), MEMF(self + 0x38), native.eax, original.eax,
+                    native.fpu_cmp, original.fpu_cmp, native.flag_k, native.flag_a, native.flag_b,
+                    original.flag_k, original.flag_a, original.flag_b);
+            assert(0);
+        }
+    }
+
+    MEM32(0x01729684u) = 0x10014FB0u;
+    for (unsigned i = 0; i < 512; ++i) {
+        const uint32_t src = ARENA + 0xD100u, dst = src + (i % 11);
+        reset(self, dst, src);
+        MEM32(self + 0x44) = i % 4;
+        MEM32(self + 0x48) = i % 13;
+        MEM32(self + 0x4C) = 0;
+        for (unsigned j = 0; j < 64; ++j) MEM8(src + j) = (uint8_t)random_u32();
+        compare(__wrap_sub_00BD52C0, __real_sub_00BD52C0, "VM property copy");
+    }
+    puts("PASS 30000 PhysX and octree full-state comparisons");
+}
+
 int main(void)
 {
     assert(mmap((void *)VOID_GUEST_BASE, MEMORY, PROT_READ | PROT_WRITE,
         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == (void *)VOID_GUEST_BASE);
-    map_cases(); map2_cases(); vm_cases(); collision_cases(); crt_cases(); particle_cases(); shader_cases();
+    leaf_cases(); map_cases(); map2_cases(); vm_cases(); collision_cases(); crt_cases(); particle_cases(); shader_cases();
     printf("%s %u contract cases, %u mismatches, %u collision fallbacks to the original\n",
            failures ? "FAIL" : "PASS", checks, failures, fallbacks_seen);
     return failures != 0;

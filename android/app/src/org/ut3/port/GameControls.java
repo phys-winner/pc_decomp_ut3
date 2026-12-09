@@ -8,6 +8,7 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.media.AudioAttributes;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CombinedVibration;
@@ -119,7 +120,7 @@ final class GameControls extends View implements SensorEventListener {
     private String hintText;
     private long hintUntil;
     private final Runnable contextPoll=new Runnable() {
-        @Override public void run() { syncContext();applyPendingSettings();postDelayed(this,100); }
+        @Override public void run() { syncContext();applyPendingSettings();updateRumble();postDelayed(this,100); }
     };
     private final Runnable uiPoll=new Runnable() {
         @Override public void run() {
@@ -421,9 +422,14 @@ final class GameControls extends View implements SensorEventListener {
     }
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         releaseInput();
-        android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars());
-        safe.set(bars.left,bars.top,bars.right,bars.bottom);
-        if(insets.getDisplayCutout()!=null) {
+        /* WindowInsets.Type is Android 11 (API 30); the system-window insets are the same bars before it.
+           The display cutout exists from Android 9 (API 28). */
+        if(Build.VERSION.SDK_INT>=30) {
+            android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars());
+            safe.set(bars.left,bars.top,bars.right,bars.bottom);
+        } else safe.set(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),
+            insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
+        if(Build.VERSION.SDK_INT>=28&&insets.getDisplayCutout()!=null) {
             safe.left=Math.max(safe.left,insets.getDisplayCutout().getSafeInsetLeft());
             safe.top=Math.max(safe.top,insets.getDisplayCutout().getSafeInsetTop());
             safe.right=Math.max(safe.right,insets.getDisplayCutout().getSafeInsetRight());
@@ -436,11 +442,11 @@ final class GameControls extends View implements SensorEventListener {
     }
     @Override public void onWindowFocusChanged(boolean value) {
         super.onWindowFocusChanged(value); focused=value;
-        if(!value) windowFocusLost(); else updateGyro();
+        if(!value) { windowFocusLost();stopRumble(); } else updateGyro();
     }
     @Override protected void onDetachedFromWindow() {
         removeCallbacks(contextPoll);removeCallbacks(uiPoll);removeCallbacks(hintCheck);
-        removeCallbacks(rumblePoll);rumblePolling=false;rumble(0);
+        stopRumble();
         release();super.onDetachedFromWindow();
     }
     @Override protected void onAttachedToWindow() { super.onAttachedToWindow();post(contextPoll); }
@@ -1000,7 +1006,7 @@ final class GameControls extends View implements SensorEventListener {
     /** A short vibration for each weapon a swipe passes. */
     private void weaponTick() {
         try {
-            if(vibrator!=null&&vibrator.hasVibrator()) {
+            if(Build.VERSION.SDK_INT>=29&&vibrator!=null&&vibrator.hasVibrator()) {
                 vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK));return;
             }
         } catch(RuntimeException ignored) { }
@@ -1381,38 +1387,56 @@ final class GameControls extends View implements SensorEventListener {
     private void padSubmit() {
         int lt=Math.round(255*Math.max(padLT,padKeyLT)),rt=Math.round(255*Math.max(padRT,padKeyRT));
         GameActivity.nativeGamepad(padPresent,padKeys|padHat,lt,rt,stick16(padX),stick16(-padY),stick16(padRX),stick16(-padRY));
-        if(padPresent&&!rumblePolling){rumblePolling=true;postDelayed(rumblePoll,RUMBLE_POLL_MS);}
     }
 
     // ------------------------------------------------------------------ rumble
-    /** The original force feedback (XnaForceFeedbackManager) sets motor speeds every frame of play;
-     *  they drive the vibrators of the gamepad in hand, never the phone's. A one-shot outlasts the
-     *  poll and is renewed before it ends, so a steady rumble has no gaps. */
+    /** The game's force feedback sets motor speeds every frame. Renew each one-shot before it ends. */
     private static final long RUMBLE_POLL_MS=40,RUMBLE_MS=1000,RUMBLE_RENEW_MS=800;
-    private int padDevice=-1,rumbleMotors,rumbleLogged;
-    private long rumbleSince;
-    private boolean rumblePolling;
+    private static final AudioAttributes GAME_VIBRATION=new AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_GAME).build();
+    private int padDevice=-1,padMotors,deviceMotor;
+    private long padRumbleSince,deviceRumbleSince;
+    private boolean rumblePolling,deviceVibration=true;
     private final Runnable rumblePoll=new Runnable() {
         @Override public void run() {
-            rumble(padPresent&&focused?GameActivity.nativeRumble():0);
-            if(padPresent)postDelayed(this,RUMBLE_POLL_MS);
-            else rumblePolling=false;
+            if(!canRumble()){stopRumble();return;}
+            long sample=GameActivity.nativeRumble();
+            int motors=(int)sample;
+            rumblePad((sample>>>32)==0?motors:0);
+            rumbleDevice(deviceVibration?Math.max(motors>>>16,motors&0xFFFF):0);
+            postDelayed(this,RUMBLE_POLL_MS);
         }
     };
+    private boolean canRumble() {
+        return focused&&playing&&padPresent;
+    }
+    private void updateRumble() {
+        PortPreferences prefs=preferences();
+        deviceVibration=prefs==null||prefs.getBoolean("deviceVibration",true);
+        if(!deviceVibration)rumbleDevice(0);
+        if(!canRumble())stopRumble();
+        else if(!rumblePolling){rumblePolling=true;rumblePoll.run();}
+    }
+    private void stopRumble() {
+        if(rumblePolling){removeCallbacks(rumblePoll);rumblePolling=false;}
+        rumblePad(0);
+        rumbleDevice(0);
+    }
+    private void selectPadDevice(int id) {
+        if(id==padDevice)return;
+        rumblePad(0);
+        padDevice=id;
+    }
     /** Left (low-frequency) motor in the high 16 bits, right in the low 16, as XInput has them. */
-    private void rumble(int motors) {
+    private void rumblePad(int motors) {
         long now=SystemClock.uptimeMillis();
-        if(motors==rumbleMotors&&(motors==0||now-rumbleSince<RUMBLE_RENEW_MS))return;
+        if(motors==padMotors&&(motors==0||now-padRumbleSince<RUMBLE_RENEW_MS))return;
         boolean stop=motors==0;
-        rumbleMotors=motors;rumbleSince=now;
-        InputDevice device=padDevice>=0?InputDevice.getDevice(padDevice):null;
+        padMotors=motors;padRumbleSince=now;
         int left=motors>>>16,right=motors&0xFFFF;
-        if(!stop&&rumbleLogged<3) {
-            ++rumbleLogged;
-            android.util.Log.i("UT3","gamepad rumble "+left+"/"+right+" for "+(device==null?"no device":device.getName()));
-        }
-        if(device==null)return;
         try {
+            InputDevice device=padDevice>=0?InputDevice.getDevice(padDevice):null;
+            if(device==null)return;
             if(Build.VERSION.SDK_INT>=31) {
                 VibratorManager manager=device.getVibratorManager();
                 int[] ids=manager.getVibratorIds();
@@ -1432,7 +1456,19 @@ final class GameControls extends View implements SensorEventListener {
                 else pad.vibrate(rumbleShot(Math.max(left,right)));
             }
         } catch(RuntimeException e) {
-            android.util.Log.w("UT3","gamepad rumble: "+e);
+            android.util.Log.w("UT3","gamepad vibration: "+e);
+        }
+    }
+    private void rumbleDevice(int speed) {
+        long now=SystemClock.uptimeMillis();
+        if(speed==deviceMotor&&(speed==0||now-deviceRumbleSince<RUMBLE_RENEW_MS))return;
+        deviceMotor=speed;deviceRumbleSince=now;
+        try {
+            if(vibrator==null||!vibrator.hasVibrator())return;
+            if(speed==0)vibrator.cancel();
+            else vibrator.vibrate(rumbleShot(speed),GAME_VIBRATION);
+        } catch(RuntimeException e) {
+            android.util.Log.w("UT3","device vibration: "+e);
         }
     }
     private static VibrationEffect rumbleShot(int speed) {
@@ -1442,7 +1478,7 @@ final class GameControls extends View implements SensorEventListener {
     /** A gamepad button: true when the layer used it. */
     boolean gamepadKey(KeyEvent event) {
         if(!gamepad(event))return false;
-        padDevice=event.getDeviceId();
+        selectPadDevice(event.getDeviceId());
         int key=event.getKeyCode();
         if(event.getAction()!=KeyEvent.ACTION_DOWN&&event.getAction()!=KeyEvent.ACTION_UP)return false;
         boolean down=event.getAction()==KeyEvent.ACTION_DOWN;
@@ -1456,6 +1492,7 @@ final class GameControls extends View implements SensorEventListener {
             padSubmit();
         }
         syncContext();
+        updateRumble();
         // A, B, X, Y, Start and Back skip the movie the engine shows. A menu below sees neither the press
         // nor its release: B or Start as its Escape would also leave the menu once the movie is gone.
         if(down&&event.getRepeatCount()==0&&(bit&0xF030)!=0&&GameActivity.nativeMoviePlaying()) {
@@ -1468,16 +1505,17 @@ final class GameControls extends View implements SensorEventListener {
         }
         if((cursorContext&3)==3) {
             int vk=menuKey(key);
-            if(vk==0)return bit!=0||trigger;
+            if(vk==0)return true;
             GameActivity.nativeKey(vk,down);
             return true;
         }
-        return bit!=0||trigger||menuKey(key)!=0;
+        // Unmapped controller buttons must not fall through to desktop key bindings.
+        return true;
     }
     /** Gamepad sticks, triggers and a D-pad reported as a hat: true when the layer used them. */
     boolean gamepadMotion(MotionEvent event) {
         if((event.getSource()&InputDevice.SOURCE_JOYSTICK)!=InputDevice.SOURCE_JOYSTICK||event.getActionMasked()!=MotionEvent.ACTION_MOVE)return false;
-        padDevice=event.getDeviceId();
+        selectPadDevice(event.getDeviceId());
         padX=raw(event,MotionEvent.AXIS_X);padY=raw(event,MotionEvent.AXIS_Y);
         padRX=raw(event,MotionEvent.AXIS_Z);padRY=raw(event,MotionEvent.AXIS_RZ);
         if(padRX==0&&padRY==0){padRX=raw(event,MotionEvent.AXIS_RX);padRY=raw(event,MotionEvent.AXIS_RY);}
@@ -1489,6 +1527,7 @@ final class GameControls extends View implements SensorEventListener {
         padPresent=true;
         padSubmit();
         syncContext();
+        updateRumble();
         if((cursorContext&3)==3) {
             // The stick or the hat as a held arrow key, repeating like a keyboard's.
             float x=hatX!=0?hatX:axis(event,MotionEvent.AXIS_X),y=hatY!=0?hatY:axis(event,MotionEvent.AXIS_Y);
@@ -1512,7 +1551,7 @@ final class GameControls extends View implements SensorEventListener {
     /** Focus, the surface or the pad itself is gone: Android sends no further edges, so neutral. */
     void releaseGamepad(boolean attached) {
         padRelease();
-        rumble(0);
+        stopRumble();
         padKeys=padHat=padMovieKeys=0;padX=padY=padRX=padRY=padLT=padRT=padKeyLT=padKeyRT=0;
         if(padPresent){padPresent=attached;GameActivity.nativeGamepad(attached,0,0,0,0,0,0,0);}
     }

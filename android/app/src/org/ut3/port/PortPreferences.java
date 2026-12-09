@@ -12,7 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.Properties;
 import java.util.Locale;
 
-/** Settings live beside saves in the app's external files directory. */
+/** Settings live beside saves in the userdata directory of the selected storage root. */
 final class PortPreferences {
     private final File file;
     private final File layoutFile;

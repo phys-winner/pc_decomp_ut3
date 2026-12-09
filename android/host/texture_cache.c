@@ -7,10 +7,44 @@
 #include <unistd.h>
 
 static const uint8_t *pack;
+static size_t pack_size;
 static const utx_entry *entries;
 static uint32_t count;
 static tvtx_crc_tables tables;
 _Static_assert(sizeof(utx_entry)==48,"UTX3 entry layout");
+
+/* Only immutable pack bytes may be touched while the guest machine is released.
+ * Check residency in bounded chunks; resident mips avoid a machine handoff. */
+extern int void_machine_is_owned(void) __attribute__((weak));
+void void_texture_cache_prefault(const uint8_t *data, size_t bytes)
+{
+#if defined(__linux__)
+    uintptr_t base=(uintptr_t)pack, address=(uintptr_t)data;
+    if(!pack||!bytes||address<base||address-base>=pack_size||
+       bytes>pack_size-(address-base)||!void_machine_is_owned||!void_machine_is_owned())return;
+    static uintptr_t page;
+    if(!page) { long size=sysconf(_SC_PAGESIZE);page=size>0?(uintptr_t)size:4096; }
+    uintptr_t start=address&~(page-1),end=(address+bytes+page-1)&~(page-1);
+    size_t pages=(end-start)/page;
+    if(pages>65536)return;
+    unsigned char resident[256];
+    int missing=0;
+    for(size_t at=0;at<pages&&!missing;at+=sizeof resident) {
+        size_t n=pages-at<sizeof resident?pages-at:sizeof resident;
+        if(mincore((void*)(start+at*page),n*page,resident))return;
+        for(size_t i=0;i<n;i++)missing|=!(resident[i]&1);
+    }
+    if(!missing)return;
+    void_blocking_begin();
+    madvise((void*)start,end-start,MADV_WILLNEED);
+    volatile uint8_t sink=0;
+    for(uintptr_t at=start;at<end;at+=page)sink^=*(const volatile uint8_t*)at;
+    (void)sink;
+    void_blocking_end();
+#else
+    (void)data;(void)bytes;
+#endif
+}
 
 void void_texture_cache_init(const char *game)
 {
@@ -43,6 +77,7 @@ void void_texture_cache_init(const char *game)
             munmap((void*)data,(size_t)size);void_log("[textures] invalid cache index; using DXT");return;
         }
     }
+    pack_size=(size_t)size;
     tvtx_crc_init(&tables);pack=data;entries=index;count=h.count;
     void_log("[textures] optional %s cache: %u mip keys, %llu bytes",h.family==2?"ASTC":"ETC2",count,(unsigned long long)size);
 }
@@ -52,8 +87,10 @@ const utx_entry *void_texture_cache_find(uint32_t format,uint32_t w,uint32_t h,u
     if(!pack||(format!=0x31545844u&&format!=0x33545844u&&format!=0x35545844u)||
        pitch!=((w+3)/4)*(format==0x31545844u?8:16))return NULL;
     uint64_t bytes=utx_level_size(format,w,h);
+    void_texture_cache_prefault(data,(size_t)bytes);
     const utx_entry *e=utx_find(entries,count,utx_key(&tables,format,w,h,data,(size_t)bytes));
     if(!e||e->width!=w||e->height!=h||e->levels<levels)return NULL;
+    void_texture_cache_prefault(pack+e->raw_offset,(size_t)bytes);
     if(utx_key(&tables,format,w,h,pack+e->raw_offset,(size_t)bytes)!=e->key)return NULL;
     return e;
 }

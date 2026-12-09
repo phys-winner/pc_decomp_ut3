@@ -8,7 +8,10 @@
  * machine to a waiting thread instead of re-acquiring it immediately. */
 #define _GNU_SOURCE
 #include "host.h"
+#define PORT_CORES_IMPLEMENTATION
+#include "../launcher/native/cores.h"
 #include <errno.h>
+#include <dlfcn.h>
 #include <sched.h>
 #include <setjmp.h>
 #include <time.h>
@@ -181,7 +184,95 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+/* Read once, before any machine acquisition; disabled hot paths only branch. */
+static pthread_once_t wait_stats_once = PTHREAD_ONCE_INIT;
+static int wait_stats_enabled;
+typedef struct { void *caller; uint64_t ns, count; } wait_site;
+static __thread struct {
+    uint64_t lock_ns[2], lock_count[2], yield_ns, yields, blocked_ns, blocks;
+    uint64_t block_start, last_log, last_cpu;
+    void *block_caller;
+    uint32_t last_frame;
+    int after_block;
+    wait_site sites[32], overflow;
+} t_wait;
+
+static void wait_stats_init(void)
+{
+    char path[4096];
+    snprintf(path, sizeof path, "%s/wait-stats", void_data_dir());
+    FILE *f = fopen(path, "rb");
+    int enabled = f && fgetc(f) == '1';
+    if (f) fclose(f);
+    if (enabled) void_log("[wait] stats on");
+    __atomic_store_n(&wait_stats_enabled, enabled, __ATOMIC_RELEASE);
+}
+
+static uint64_t wait_cpu_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void void_wait_stats_tick(uint32_t frame)
+{
+    if (__atomic_load_n(&wait_stats_enabled, __ATOMIC_RELAXED) != 1) return;
+    uint64_t now = now_ns();
+    if (!t_wait.last_log) {
+        memset(&t_wait, 0, sizeof t_wait);
+        t_wait.last_log = now;
+        t_wait.last_cpu = wait_cpu_ns();
+        t_wait.last_frame = frame;
+        return;
+    }
+    if (now - t_wait.last_log < 5000000000ull) return;
+    uint32_t frames = frame - t_wait.last_frame;
+    if (!frames) return;
+    uint64_t cpu = wait_cpu_ns();
+    double ms = 1.0 / (1000000.0 * frames), per = 1.0 / frames;
+    char top[2048] = "";
+    size_t used = 0;
+    /* Select six largest buckets, including overflow, only at log time. */
+    for (int rank = 0; rank < 6; ++rank) {
+        wait_site *best = &t_wait.overflow;
+        for (int i = 0; i < 32; ++i)
+            if (t_wait.sites[i].ns > best->ns) best = &t_wait.sites[i];
+        if (!best->count) break;
+        Dl_info info = {0};
+        const char *module = "unknown", *symbol = "";
+        uintptr_t offset = (uintptr_t)best->caller;
+        if (best == &t_wait.overflow) module = "overflow";
+        else if (dladdr(best->caller, &info)) {
+            if (info.dli_fname) {
+                const char *slash = strrchr(info.dli_fname, '/');
+                module = slash ? slash + 1 : info.dli_fname;
+            }
+            offset -= (uintptr_t)info.dli_fbase;
+            if (info.dli_sname) symbol = info.dli_sname;
+        }
+        int n = snprintf(top + used, sizeof top - used, " %s+0x%llx%s%s %.2f ms (%.1f)",
+            module, (unsigned long long)offset, *symbol ? " " : "", symbol,
+            best->ns * ms, best->count * per);
+        if (n < 0 || (size_t)n >= sizeof top - used) break;
+        used += (size_t)n;
+        best->ns = best->count = 0;
+    }
+    void_log("[wait] tid %d frames %u: per frame lock %.2f ms (%.1f waits), yield %.2f ms (%.1f), blocked %.2f ms (%.1f); cpu %.2f ms; top:%s; lock split first %.2f ms (%.1f), after-block %.2f ms (%.1f)",
+        (int)gettid(), frames, (t_wait.lock_ns[0] + t_wait.lock_ns[1]) * ms,
+        (t_wait.lock_count[0] + t_wait.lock_count[1]) * per,
+        t_wait.yield_ns * ms, t_wait.yields * per, t_wait.blocked_ns * ms,
+        t_wait.blocks * per, (cpu - t_wait.last_cpu) * ms, top,
+        t_wait.lock_ns[0] * ms, t_wait.lock_count[0] * per,
+        t_wait.lock_ns[1] * ms, t_wait.lock_count[1] * per);
+    memset(&t_wait, 0, sizeof t_wait);
+    t_wait.last_log = now;
+    t_wait.last_cpu = cpu;
+    t_wait.last_frame = frame;
+}
+
 static void pin_guest_thread(void);
+static void repin_guest_thread(void);
 
 static void machine_acquire(void)
 {
@@ -190,12 +281,17 @@ static void machine_acquire(void)
     if (ticket != ticket_serving) {
         uint64_t start = now_ns();
         while (ticket != ticket_serving) pthread_cond_wait(&mcond, &mlock);
-        t_lock_wait_ns += now_ns() - start;
+        uint64_t elapsed = now_ns() - start;
+        t_lock_wait_ns += elapsed;
+        if (__atomic_load_n(&wait_stats_enabled, __ATOMIC_RELAXED) == 1) {
+            t_wait.lock_ns[t_wait.after_block] += elapsed;
+            ++t_wait.lock_count[t_wait.after_block];
+        }
     }
     pthread_mutex_unlock(&mlock);
     t_machine_owned = 1;
     /* Android may reset affinity when the app changes lifecycle state. */
-    pin_guest_thread();
+    repin_guest_thread();
 }
 
 static void machine_release(void)
@@ -230,6 +326,7 @@ static uint32_t make_peb(void)
 
 static void_thread *thread_new(uint32_t guest_stack)
 {
+    pthread_once(&wait_stats_once, wait_stats_init);
     void_thread *t = (void_thread *)calloc(1, sizeof *t);
     if (!t) void_fatal("thread allocation failed");
     if (!guest_stack) guest_stack = GUEST_STACK_DEFAULT;
@@ -328,13 +425,36 @@ void void_blocking_begin(void)
     void_thread *t = t_self;
     if (!t || t->depth <= 0) void_fatal("blocking call outside the guest machine");
     void_regs_save(&t->regs);
+    if (__atomic_load_n(&wait_stats_enabled, __ATOMIC_RELAXED) == 1) {
+        t_wait.block_caller = __builtin_return_address(0);
+        t_wait.block_start = now_ns();
+    }
     machine_release();
 }
 
 void void_blocking_end(void)
 {
     void_thread *t = t_self;
-    machine_acquire();
+    if (__atomic_load_n(&wait_stats_enabled, __ATOMIC_RELAXED) == 1) {
+        uint64_t elapsed = now_ns() - t_wait.block_start;
+        wait_site *site = &t_wait.overflow;
+        unsigned slot = ((uintptr_t)t_wait.block_caller >> 2) & 31;
+        for (unsigned i = 0; i < 32; ++i) {
+            wait_site *candidate = &t_wait.sites[(slot + i) & 31];
+            if (!candidate->count || candidate->caller == t_wait.block_caller) {
+                site = candidate;
+                site->caller = t_wait.block_caller;
+                break;
+            }
+        }
+        site->ns += elapsed;
+        ++site->count;
+        t_wait.blocked_ns += elapsed;
+        ++t_wait.blocks;
+        t_wait.after_block = 1;
+        machine_acquire();
+        t_wait.after_block = 0;
+    } else machine_acquire();
     void_regs_load(&t->regs);
 }
 
@@ -354,9 +474,14 @@ static void yield_hook(void)
     pthread_cond_broadcast(&mcond);
     while (ticket != ticket_serving) pthread_cond_wait(&mcond, &mlock);
     t_machine_owned = 1;
-    t_lock_wait_ns += now_ns() - start;
+    uint64_t elapsed = now_ns() - start;
+    t_lock_wait_ns += elapsed;
+    if (__atomic_load_n(&wait_stats_enabled, __ATOMIC_RELAXED) == 1) {
+        t_wait.yield_ns += elapsed;
+        ++t_wait.yields;
+    }
     pthread_mutex_unlock(&mlock);
-    pin_guest_thread();
+    repin_guest_thread();
     void_regs_load(&t->regs);
 }
 
@@ -681,16 +806,20 @@ WINAPI_EXPORT(K32, TlsSetValue, 2)
     return 1;
 }
 
-/* Critical sections live in guest memory; contention waits on a generation
- * counter so an unlock between the owner check and the wait is never lost.
- * cs_waiters counts threads parked on it: a waiter registers while it still
- * holds the machine and only then lets it go, and a release runs on the
- * machine too, so a release that sees no waiters skips the wake-up (the
- * game's CRT takes a few thousand uncontended sections a frame). */
+/* Critical sections live in guest memory. Register a private waiter before
+ * dropping the machine so a release before pthread_cond_wait is not lost.
+ * The oldest waiter receives ownership before being signalled: the releasing
+ * guest cannot immediately take the section back and starve a loading worker.
+ * cs_waiters lets uncontended releases skip cs_lock altogether. */
 static pthread_mutex_t cs_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t cs_cond = PTHREAD_COND_INITIALIZER;
-static uint64_t cs_generation;
 static uint32_t cs_waiters;
+typedef struct cs_waiter {
+    struct cs_waiter *next;
+    uint32_t cs, tid;
+    pthread_cond_t cond;
+    int released;                    /* cs_leave transferred ownership */
+} cs_waiter;
+static cs_waiter *cs_waiter_list;     /* guarded by cs_lock; newest first */
 
 static uint32_t cs_effective_spin(uint32_t spin)
 {
@@ -737,15 +866,22 @@ static void cs_enter(uint32_t cs)
             return;
         }
         pthread_mutex_lock(&cs_lock);
-        uint64_t seen = cs_generation;
+        cs_waiter self = { cs_waiter_list, cs, tid, PTHREAD_COND_INITIALIZER, 0 };
+        cs_waiter_list = &self;
         __atomic_add_fetch(&cs_waiters, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&cs_lock);
         void_blocking_begin();
         pthread_mutex_lock(&cs_lock);
-        while (cs_generation == seen) pthread_cond_wait(&cs_cond, &cs_lock);
+        while (!self.released) pthread_cond_wait(&self.cond, &cs_lock);
+        for (cs_waiter **link = &cs_waiter_list; *link; link = &(*link)->next)
+            if (*link == &self) { *link = self.next; break; }
         __atomic_sub_fetch(&cs_waiters, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&cs_lock);
+        /* No release can still reference this stack waiter after unlinking.
+         * Guest ExitThread cannot run while parked; TerminateThread is unsupported. */
+        pthread_cond_destroy(&self.cond);
         void_blocking_end();
+        return;                     /* ownership and recursion were set by cs_leave */
     }
 }
 
@@ -762,8 +898,16 @@ static void cs_leave(uint32_t cs)
         MEM32(cs + 4) = 0xFFFFFFFFu;
         if (__atomic_load_n(&cs_waiters, __ATOMIC_ACQUIRE)) {
             pthread_mutex_lock(&cs_lock);
-            ++cs_generation;
-            pthread_cond_broadcast(&cs_cond);
+            cs_waiter *oldest = NULL;
+            for (cs_waiter *waiter = cs_waiter_list; waiter; waiter = waiter->next)
+                if (waiter->cs == cs && !waiter->released) oldest = waiter;
+            if (oldest) {
+                MEM32(cs + 12) = oldest->tid;
+                MEM32(cs + 8) = 1;
+                MEM32(cs + 4) = 0;
+                oldest->released = 1;
+                pthread_cond_signal(&oldest->cond);
+            }
             pthread_mutex_unlock(&cs_lock);
         }
     } else {
@@ -1025,6 +1169,36 @@ static pthread_once_t big_cores_once = PTHREAD_ONCE_INIT;
 static cpu_set_t native_worker_original_mask;
 static int native_worker_original_valid;
 
+static const char *guest_core_policy = "off";
+static int guest_pin_every;
+/* All mutable process policy is guarded here; acquisitions read a TLS snapshot.
+ * Initial/lifecycle pins and intentional offloads are not scheduler fights. */
+static pthread_mutex_t core_policy_lock = PTHREAD_MUTEX_INITIALIZER;
+static port_core_fight guest_fights;
+static port_core_cpu core_hardware[CPU_SETSIZE], core_dynamic[CPU_SETSIZE];
+static int core_fight_enabled, core_pool_forced, core_cpu_count;
+static uint64_t core_maintenance_at, core_summary_at, core_pool_moved, core_probe_at;
+static unsigned core_putbacks, core_acquires, core_pin_failures;
+static int core_pin_abandoned;
+static __thread unsigned t_pin_failure_streak;
+static __thread cpu_set_t t_affinity_observed;
+static __thread int t_affinity_observed_valid;
+static __thread cpu_set_t t_guest_cores;
+static __thread int t_affinity_expected;
+static void core_maintenance(uint64_t now, int learn);
+static void core_worker_start(void);
+static int core_apply_locked(void);
+
+static unsigned affinity_epoch = 1;
+static __thread unsigned t_affinity_epoch, t_affinity_acquires;
+
+void void_guest_affinity_refresh(void)
+{
+    __atomic_add_fetch(&affinity_epoch, 1, __ATOMIC_RELAXED);
+}
+
+static void core_pin_guest_thread(void);
+
 static long cpu_value(int cpu, const char *name)
 {
     char path[96];
@@ -1043,6 +1217,20 @@ static void big_cores_init(void)
      * audio/driver pthreads otherwise inherit the guest's single prime core. */
     native_worker_original_valid = sched_getaffinity(0, sizeof native_worker_original_mask,
                                                     &native_worker_original_mask) == 0;
+    /* Launcher option core_fight (port.json; the shared launcher's defaultWhen makes it auto on HyperOS),
+     * with the QA switches of perf-flags.env on top (cores.h). */
+    const char *option = getenv("PORT_OPTION_CORE_FIGHT");
+    const char *source = getenv("PORT_OPTION_SOURCE_CORE_FIGHT");
+    const char *fight = getenv("VOID_GUEST_CORE_FIGHT");
+    const char *force = getenv("VOID_GUEST_CORE_POOL");
+    core_fight_enabled = port_core_fight_mode(option, fight, force, &core_pool_forced);
+    void_log("[cores] core_fight=%s (source: %s) detection=%d forced=%d%s%s%s%s",
+             option && *option ? option : "unset", source && *source ? source : "none",
+             core_fight_enabled, core_pool_forced,
+             fight ? " qa VOID_GUEST_CORE_FIGHT=" : "", fight ? fight : "",
+             force ? " qa VOID_GUEST_CORE_POOL=" : "", force ? force : "");
+    const char *every = getenv("VOID_GUEST_PIN_EVERY");
+    guest_pin_every = every && *every == '1';
     const char *env = getenv("VOID_BIG_CORES");
     if (env && *env == '0') return;
     long value[CPU_SETSIZE];
@@ -1059,6 +1247,17 @@ static void big_cores_init(void)
     if (cpus < 2 || best == worst) return;       /* homogeneous or unknown: leave the scheduler alone */
     CPU_ZERO(&big_cores);
     for (int i = 0; i < cpus; ++i) if (value[i] == best) { CPU_SET(i, &big_cores); ++big_cores_count; }
+    guest_core_policy = "prime";
+    if (core_fight_enabled) {
+        core_cpu_count = cpus;
+        for (int i = 0; i < cpus; ++i) {
+            core_hardware[i].capacity = cpu_value(i, "cpu_capacity");
+            core_hardware[i].max_freq = cpu_value(i, "cpufreq/cpuinfo_max_freq");
+            core_dynamic[i] = core_hardware[i];
+            core_dynamic[i].scaling_max_freq = cpu_value(i, "cpufreq/scaling_max_freq");
+            core_dynamic[i].online = cpu_value(i, "online") != 0;
+        }
+    }
     char list[64] = "";
     for (int i = 0, n = 0; i < cpus && n < 56; ++i)
         if (CPU_ISSET(i, &big_cores)) n += snprintf(list + n, sizeof list - (size_t)n, "%s%d", n ? "," : "", i);
@@ -1066,10 +1265,230 @@ static void big_cores_init(void)
         use_capacity ? "capacity" : "max frequency", best, worst);
 }
 
+/* Slow path only: sysfs is never read on a healthy acquisition. */
+static void core_mask_text(const cpu_set_t *mask, char *out, size_t size)
+{
+    size_t n = 0;
+    out[0] = 0;
+    for (int i = 0; i < core_cpu_count && n + 16 < size; ++i)
+        if (CPU_ISSET(i, mask)) n += snprintf(out + n, size - n, "%s%d", n ? "," : "", i);
+}
+
+/* Called under core_policy_lock, including by the first guest pin. */
+static void core_maintenance(uint64_t now, int learn)
+{
+    if (!core_pin_abandoned && (learn || (core_fight_enabled && guest_fights.sticky && now >= core_maintenance_at))) {
+        const port_core_cpu *table = core_dynamic;
+        unsigned char selected[CPU_SETSIZE];
+        if (learn) core_worker_start();
+        cpu_set_t pool;
+        CPU_ZERO(&pool);
+        int offline = 0;
+        size_t count = port_core_pool_select(table, (size_t)core_cpu_count, selected);
+        for (int i = 0; i < core_cpu_count; ++i) {
+            if (selected[i]) CPU_SET(i, &pool);
+            if (CPU_ISSET(i, &big_cores) && !table[i].online) offline = 1;
+        }
+        if (learn || (count && !CPU_EQUAL(&pool, &big_cores) &&
+                      (offline || now - core_pool_moved >= PORT_CORE_POOL_PAUSE_NS))) {
+            char old[256], next[256], clocks[1024] = "";
+            core_mask_text(&big_cores, old, sizeof old);
+            core_mask_text(count ? &pool : &big_cores, next, sizeof next);
+            for (int i = 0, n = 0; i < core_cpu_count && n + 48 < (int)sizeof clocks; ++i)
+                n += snprintf(clocks + n, sizeof clocks - (size_t)n, "%s%d:%ldMHz%s", i ? "," : "", i,
+                    (table[i].scaling_max_freq > 0 ? table[i].scaling_max_freq : table[i].max_freq) / 1000,
+                    table[i].online ? "" : "(offline)");
+            if (count) {
+                big_cores = pool;
+                guest_core_policy = "fast-pool";
+                core_pool_moved = now;
+                __atomic_add_fetch(&affinity_epoch, 1, __ATOMIC_RELAXED);
+            }
+            void_log("[cores] %s: put-backs=%u window=10s %s -> %s; %s; %s",
+                learn ? "fight" : "pool", learn && !core_pool_forced ? PORT_CORE_FIGHT_LIMIT : 0,
+                old, next, clocks, core_pool_forced ? "forced" : (count ? "sticky fast-pool" : "empty pool; retaining mask"));
+        }
+    }
+    if (now >= core_summary_at) {
+        char list[256];
+        core_mask_text(&big_cores, list, sizeof list);
+        double interval = core_summary_at ?
+            (double)(now - (core_summary_at - UINT64_C(60000000000))) / 1e9 : 0.0;
+        void_log("[cores] summary: %s put-backs=%u put-backs/min=%.1f acquisitions=%u interval=%.1fs policy=%s cores=%s learned=%d pin-failures=%u",
+            core_fight_enabled ? "enabled" : "disabled", core_putbacks, interval > 0 ? 60.0 * core_putbacks / interval : 0.0, __atomic_exchange_n(&core_acquires, 0, __ATOMIC_RELAXED),
+            interval,
+            guest_core_policy, list, guest_fights.sticky, core_pin_failures);
+        core_pin_failures = 0;
+        core_putbacks = 0;
+        core_summary_at = now + UINT64_C(60000000000);
+    }
+    __atomic_store_n(&core_maintenance_at, now +
+        (guest_fights.sticky ? UINT64_C(1000000000) : UINT64_C(60000000000)), __ATOMIC_RELAXED);
+}
+
+/* Only the monitor does recurring sysfs I/O; no files are read with policy lock held. */
+static void core_refresh_once(void)
+{
+    port_core_cpu table[CPU_SETSIZE];
+    for (int i = 0; i < core_cpu_count; ++i) {
+        table[i] = core_hardware[i];
+        table[i].scaling_max_freq = cpu_value(i, "cpufreq/scaling_max_freq");
+        table[i].online = cpu_value(i, "online") != 0;
+    }
+    pthread_mutex_lock(&core_policy_lock);
+    memcpy(core_dynamic, table, sizeof(port_core_cpu) * (size_t)core_cpu_count);
+    core_maintenance(now_ns(), 0);
+    pthread_mutex_unlock(&core_policy_lock);
+}
+
+static void *core_worker(void *unused)
+{
+    (void)unused;
+    if (native_worker_original_valid)
+        sched_setaffinity(0, sizeof native_worker_original_mask, &native_worker_original_mask);
+    do {
+        core_refresh_once();
+        struct timespec delay = {1, 0};
+        while (nanosleep(&delay, &delay) && errno == EINTR) {}
+    } while (!__atomic_load_n(&core_pin_abandoned, __ATOMIC_RELAXED));
+    return NULL;
+}
+
+/* Called under the policy lock, once after learning; healthy runs create no monitor. */
+static void core_worker_start(void)
+{
+    static int started;
+    if (!started) {
+        pthread_t thread;
+        int error = pthread_create(&thread, NULL, core_worker, NULL);
+        started = 1; /* A failed creation must not turn into a hot-path retry loop. */
+        if (!error) pthread_detach(thread);
+        else void_log("[cores] monitor unavailable: %s; retaining cached pool", strerror(error));
+    }
+}
+
+static void core_abandon_locked(void)
+{
+    if (core_pin_abandoned) return;
+    __atomic_store_n(&core_pin_abandoned, 1, __ATOMIC_RELAXED);
+    guest_core_policy = "android-fallback";
+    if (native_worker_original_valid) big_cores = native_worker_original_mask;
+    __atomic_add_fetch(&affinity_epoch, 1, __ATOMIC_RELAXED);
+    void_log("[cores] fallback: pool pin failed; restoring captured Android mask once, then no periodic pin");
+}
+
+/* Remember the kernel's accepted mask, including stable cpuset/offline clipping. */
+static int core_apply_locked(void)
+{
+    int result = core_pin_abandoned && !native_worker_original_valid ? 0 :
+        sched_setaffinity(0, sizeof big_cores, &big_cores);
+    if (result) {
+        ++core_pin_failures;
+        if (!t_pin_failure_streak++) void_log("[cores] pin failed: %s; observing failure streak", strerror(errno));
+        t_affinity_observed_valid = 0;
+    } else {
+        t_pin_failure_streak = 0;
+        t_affinity_observed_valid = !sched_getaffinity(0, sizeof t_affinity_observed, &t_affinity_observed);
+    }
+    /* A rejected mask is still an observed policy: continue probing, not silently disarm. */
+    t_affinity_expected = 1;
+    t_guest_cores = big_cores;
+    t_affinity_epoch = __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED);
+    return result;
+}
+
+static void core_pin_guest_thread(void)
+{
+    pthread_once(&big_cores_once, big_cores_init);
+    if (!big_cores_count) return;
+    unsigned epoch = __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED);
+    int current = t_affinity_epoch == epoch;
+    int established = t_affinity_expected && current;
+    uint64_t now = now_ns();
+    int cpu = -1;
+    /* Unlike glibc's rseq path, bionic sched_getcpu calls __getcpu (a syscall).
+     * Sample at up to 100 Hz across all guest threads, independent of acquisition
+     * rate: up to 1000 observations/10 s, enough for the 30 put-back threshold.
+     * The ordinary acquisition only reads the vDSO clock and a relaxed atomic. */
+    if (core_fight_enabled && established && !__atomic_load_n(&core_pin_abandoned, __ATOMIC_RELAXED)) {
+        uint64_t probe = __atomic_load_n(&core_probe_at, __ATOMIC_RELAXED);
+        if (now >= probe && __atomic_compare_exchange_n(&core_probe_at, &probe,
+                now + UINT64_C(10000000), 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) cpu = sched_getcpu();
+    }
+    int outside = cpu >= 0 && cpu < CPU_SETSIZE && !CPU_ISSET(cpu, &t_guest_cores);
+    int periodic = guest_pin_every || (t_affinity_epoch == epoch && !(++t_affinity_acquires & 255u));
+    __atomic_add_fetch(&core_acquires, 1, __ATOMIC_RELAXED);
+    int due = now >= __atomic_load_n(&core_maintenance_at, __ATOMIC_RELAXED);
+    if (current && ((!due && __atomic_load_n(&core_pin_abandoned, __ATOMIC_RELAXED)) || (!outside && !periodic && !due))) return;
+    pthread_mutex_lock(&core_policy_lock);
+    epoch = __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED);
+    current = t_affinity_epoch == epoch;
+    established = t_affinity_expected && current;
+    if (core_pin_abandoned) {
+        if (!current) core_apply_locked();
+        if (due) core_maintenance(now, 0);
+        pthread_mutex_unlock(&core_policy_lock);
+        return;
+    }
+    int changed = 0;
+    /* BioShock's safety-net cadence: inspect the mask before overwriting it.
+     * Outside-CPU checks need no affinity syscall on the ordinary fast path. */
+    if (core_fight_enabled && established && periodic && !outside) {
+        cpu_set_t actual;
+        if (!sched_getaffinity(0, sizeof actual, &actual)) {
+            changed = t_affinity_observed_valid && !CPU_EQUAL(&actual, &t_affinity_observed);
+            t_affinity_observed = actual;
+            t_affinity_observed_valid = 1;
+        }
+    }
+    int learn = core_pool_forced && !guest_fights.sticky;
+    if (learn) guest_fights.sticky = 1;
+    if (learn || now >= core_maintenance_at) core_maintenance(now, learn);
+    epoch = __atomic_load_n(&affinity_epoch, __ATOMIC_RELAXED);
+    if (!current || outside || periodic || t_affinity_epoch != epoch) {
+        int result = core_apply_locked();
+        if (core_fight_enabled && (result || (established && (outside || changed)))) {
+            if (!result) ++core_putbacks;
+            if (!guest_fights.sticky && port_core_fight_note(&guest_fights, now)) {
+                core_maintenance(now, 1);
+                result = core_apply_locked();
+            }
+            if (result && guest_fights.sticky) {
+                core_abandon_locked();
+                core_apply_locked();
+            }
+        }
+    }
+    pthread_mutex_unlock(&core_policy_lock);
+}
+
 static void pin_guest_thread(void)
 {
     pthread_once(&big_cores_once, big_cores_init);
-    if (big_cores_count) sched_setaffinity(0, sizeof big_cores, &big_cores);
+    if (core_fight_enabled) core_pin_guest_thread();
+    else if (big_cores_count) sched_setaffinity(0, sizeof big_cores, &big_cores);
+}
+
+/* machine_acquire and yield_hook run on every blocking call (Sleep, query
+ * waits): a sched_setaffinity each time cost ~1% of the game thread. But
+ * Android widens the mask far more often than on lifecycle changes (Pixel 10a:
+ * the game thread sat on CPUs 4-6 in 1/3 of samples with a once-a-second
+ * re-pin, 20.5 fps instead of 42.5). So re-pin at once whenever the thread is
+ * found off the pinned tier (sched_getcpu is cheap), and otherwise at most
+ * once a second in case the mask was widened while it stayed on the tier.
+ * The optional HyperOS policy uses BioShock's sampled checks and learned pool. */
+static void repin_guest_thread(void)
+{
+    static __thread uint64_t pinned_ns;
+    pthread_once(&big_cores_once, big_cores_init);
+    if (core_fight_enabled) { core_pin_guest_thread(); return; }
+    if (!big_cores_count) return;
+    uint64_t now = now_ns();
+    int cpu = sched_getcpu();
+    if (pinned_ns && cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(cpu, &big_cores)
+        && now - pinned_ns < 1000000000ull) return;
+    pinned_ns = now;
+    sched_setaffinity(0, sizeof big_cores, &big_cores);
 }
 
 enum { NATIVE_AFFINITY_SCOPES = 16 };
@@ -1121,7 +1540,20 @@ int void_native_worker_affinity_apply(void)
         void_log("[void] native-worker original Android affinity is unavailable");
     else if (sched_setaffinity(0, sizeof native_worker_original_mask, &native_worker_original_mask))
         void_log("[void] native-worker affinity reset failed: %s", strerror(errno));
-    else result = 1;
+    else {
+        cpu_set_t actual;
+        static __thread int mismatch_logged;
+        int read_error = sched_getaffinity(0, sizeof actual, &actual);
+        if (read_error || !CPU_EQUAL(&actual, &native_worker_original_mask)) {
+            /* OEM cpusets may silently clip a successful affinity request.
+             * Observe once per worker; never fight the scheduler in a loop. */
+            if (!mismatch_logged) {
+                void_log("[cores] native-worker affinity readback %s",
+                         read_error ? "failed" : "mismatch (Android clipped mask)");
+                mismatch_logged = 1;
+            }
+        } else result = 1;
+    }
     errno = saved_errno;
     return result;
 }

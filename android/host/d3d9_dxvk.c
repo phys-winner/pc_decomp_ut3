@@ -16,6 +16,7 @@ extern uint32_t ut3_dxvk_native_call(unsigned,void *,unsigned,const uint32_t *);
 extern uint32_t ut3_dxvk_native_create9(uint32_t);
 extern uint32_t ut3_dxvk_native_addref(void *);
 extern uint32_t ut3_dxvk_native_release(void *);
+extern int ut3_dxvk_get_display_mode(uint32_t *, uint32_t *, uint32_t *) __attribute__((weak));
 static uint32_t dxvk_guest_call(uint32_t,unsigned,unsigned,const uint32_t *);
 static void dxvk_return_float(uint32_t bits)
 {
@@ -87,6 +88,22 @@ static uint32_t dxvk_guest_call(uint32_t guest,unsigned kind,unsigned slot,const
     if(slot==2){
         if(kind==2u&&object->com.refs==1){extern void void_postfx_reset(uint32_t);void_postfx_reset(guest);}
         ut3_dxvk_native_release(object->native);return void_com_release(&object->com);
+    }
+    /* Native Android WSI reports one mode. Expose the extra render sizes to the
+     * guest only, using the existing windowed Android backbuffer reset. */
+    if (kind == 1u && (slot == 6u || slot == 7u) && ut3_dxvk_get_display_mode) {
+        uint32_t sizes[7][2], rate;
+        unsigned base = ut3_dxvk_native_call(kind, object->native, 6u, args);
+        if (base && ut3_dxvk_get_display_mode(&sizes[0][0], &sizes[0][1], &rate)) {
+            unsigned count = base + void_d3d_add_android_modes(sizes, 1, 8192) - 1;
+            if (slot == 6u) return count;
+            if (args[2] >= base && args[2] < count && void_vm_writable(args[3], 16)) {
+                const uint32_t *size = sizes[args[2] - base + 1];
+                uint32_t mode[4] = {size[0], size[1], rate, args[1]};
+                memcpy(GPTR(args[3]), mode, sizeof mode);
+                return 0;
+            }
+        } else if (slot == 6u) return base;
     }
     extern int void_postfx_draw(uint32_t,unsigned,const uint32_t*,uint32_t*);
     extern void void_postfx_reset(uint32_t);

@@ -18,10 +18,12 @@ import java.util.regex.Pattern;
  *  formats it samples (an off-screen EGL context), and the system Vulkan driver's version as the
  *  platform declares it (PackageManager features, no driver loaded). */
 final class Gpu {
-    boolean probed, s3tc, rgtc, bptc, astc, etc2;
-    String renderer = "", vendor = "";
+    boolean probed, s3tc, rgtc, bptc, astc, etc2, atc;
+    String renderer = "", vendor = "", glesDriver = "";
     int vulkan;              /* VK_MAKE_API_VERSION of the system driver; 0 without Vulkan */
     int adreno;              /* the Adreno model number; 0 on other GPUs */
+    Long formats;
+    int gles;
 
     private static Gpu cached;
 
@@ -70,13 +72,27 @@ final class Gpu {
             if (context == EGL14.EGL_NO_CONTEXT || surface == EGL14.EGL_NO_SURFACE || !EGL14.eglMakeCurrent(display, surface, surface, context)) return;
             String extensions = GLES20.glGetString(GLES20.GL_EXTENSIONS);
             String name = GLES20.glGetString(GLES20.GL_RENDERER), maker = GLES20.glGetString(GLES20.GL_VENDOR);
+            String driver = GLES20.glGetString(GLES20.GL_VERSION);
             if (name != null) renderer = name;
             if (maker != null) vendor = maker;
+            if (driver != null) glesDriver = driver;
             if (extensions != null) {
                 probed = true;
-                s3tc = extensions.contains("GL_EXT_texture_compression_s3tc")
-                    || (extensions.contains("GL_EXT_texture_compression_dxt1") && extensions.contains("GL_ANGLE_texture_compression_dxt3")
-                        && extensions.contains("GL_ANGLE_texture_compression_dxt5"));
+                int[] value = new int[1];
+                GLES20.glGetIntegerv(android.opengl.GLES30.GL_MAJOR_VERSION, value, 0);
+                gles = value[0] << 16;
+                GLES20.glGetIntegerv(android.opengl.GLES30.GL_MINOR_VERSION, value, 0);
+                gles |= value[0];
+                GLES20.glGetIntegerv(GLES20.GL_NUM_COMPRESSED_TEXTURE_FORMATS, value, 0);
+                if (value[0] >= 0 && value[0] <= 4096) {
+                    int[] compressed = new int[value[0]];
+                    if (compressed.length > 0) GLES20.glGetIntegerv(GLES20.GL_COMPRESSED_TEXTURE_FORMATS, compressed, 0);
+                    if (GLES20.glGetError() == GLES20.GL_NO_ERROR) {
+                        formats = TextureFormats.gles(compressed, extensions);
+                        atc = supportsAtc(compressed);
+                    }
+                }
+                s3tc = formats != null && (formats & 0x55L) == 0x55L;
                 rgtc = extensions.contains("GL_EXT_texture_compression_rgtc");
                 bptc = extensions.contains("GL_EXT_texture_compression_bptc");
                 astc = extensions.contains("GL_KHR_texture_compression_astc_ldr");
@@ -92,5 +108,27 @@ final class Gpu {
                 EGL14.eglTerminate(display);
             }
         }
+    }
+
+    /** Crashday requires both ATC variants and an upload into immutable storage. */
+    private static boolean supportsAtc(int[] compressed) {
+        boolean explicit = false, interpolated = false;
+        for (int format : compressed) {
+            explicit |= format == 0x8c93;
+            interpolated |= format == 0x87ee;
+        }
+        if (!explicit || !interpolated) return false;
+        int[] texture = new int[1];
+        java.nio.ByteBuffer block = java.nio.ByteBuffer.allocateDirect(16);
+        boolean supported = true;
+        for (int format : new int[]{0x8c93, 0x87ee}) {
+            GLES20.glGenTextures(1, texture, 0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture[0]);
+            android.opengl.GLES30.glTexStorage2D(GLES20.GL_TEXTURE_2D, 1, format, 4, 4);
+            GLES20.glCompressedTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, 4, 4, format, 16, block);
+            supported &= GLES20.glGetError() == GLES20.GL_NO_ERROR;
+            GLES20.glDeleteTextures(1, texture, 0);
+        }
+        return supported;
     }
 }

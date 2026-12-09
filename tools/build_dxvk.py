@@ -281,7 +281,7 @@ cpp_args = ['-fPIC', '{prefix_map}']
         # vcs_tag runs git describe in the source copy; stop it from finding this project's
         # repository so the version stays DXVK's own (meson project version fallback).
         env["GIT_CEILING_DIRECTORIES"] = str(WORK.parent)
-        ninja = SDK / "cmake/3.22.1/bin/ninja.exe"
+        ninja = SDK / "cmake/4.1.2/bin/ninja.exe"
         env["PATH"] = os.pathsep.join([str(host_tools / "glslang/bin"), str(ninja.parent), "C:/Program Files/Git/usr/bin", env["PATH"]])
         if not (OUT / "build.ninja").exists():
             run([sys.executable, "-m", "mesonbuild.mesonmain", "setup", OUT, WORK, "--cross-file", cross, "--buildtype", "release",
@@ -296,7 +296,8 @@ cpp_args = ['-fPIC', '{prefix_map}']
         import generate_dxvk_bridge
         generate_dxvk_bridge.main()
         includes = [SOURCE / "include/native/windows", SOURCE / "include/native/directx", SOURCE / "include/vulkan/include", OUT]
-        command = [LLVM / "clang++.exe", "--target=aarch64-linux-android29", "-std=c++17", "-O2", "-fPIC", "-Wall", "-Wextra", "-Wno-extern-c-compat", "-Wno-missing-field-initializers"]
+        # The adapter is linked into libut3.so, which loads from Android 8.0: emulated TLS, as the host (build_android.py HOST_API).
+        command = [LLVM / "clang++.exe", "--target=aarch64-linux-android26", "-std=c++17", "-O2", "-fPIC", "-Wall", "-Wextra", "-Wno-extern-c-compat", "-Wno-missing-field-initializers"]
         for path in includes:
             command.extend(["-I", path])
         run([*command, "-c", bridge, "-o", OUT / "bridge.o"])

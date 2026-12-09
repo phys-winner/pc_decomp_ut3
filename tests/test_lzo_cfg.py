@@ -26,8 +26,13 @@ PACKAGES = {
 }
 
 
+def game_root():
+    configured = json.loads((ROOT / 'config/inputs.json').read_text())['source_root']
+    return Path(os.environ.get('UT3_TEST_GAME', configured))
+
+
 def fixture_blocks():
-    source = Path(json.loads((ROOT / 'config/inputs.json').read_text())['source_root']) / 'UTGame/CookedPC'
+    source = game_root() / 'UTGame/CookedPC'
     for name, checksum in PACKAGES.items():
         raw = (source / name).read_bytes()
         assert hashlib.sha256(raw).hexdigest() == checksum, name
@@ -80,8 +85,7 @@ def oracle(machine, payload, capacity, source_alignment, output_alignment):
 
 def main():
     spec = next(row for row in json.loads((ROOT / 'config/modules.json').read_text())['modules'] if row['name'] == 'ut3')
-    game = Path(json.loads((ROOT / 'config/inputs.json').read_text())['source_root'])
-    image = game / spec['path']
+    image = game_root() / spec['path']
     raw = image.read_bytes()
     assert hashlib.sha256(raw).hexdigest() == spec['sha256']
     info = lift_game.analyze_pe(str(image))
@@ -112,7 +116,8 @@ def main():
     generated = output / 'generated'
     report = lift_game.emit_functions(generated, imports, decoder, {OWNER: function}, label='LZO CFG test', header_name='functions.h')
     assert not report['functions_containing_traps']
-    lift_game.emit_dispatch(generated / 'dispatch.c', [OWNER], ['functions.h'])
+    mapped_image = output / 'lzo-image.bin'
+    mapped_image.write_bytes(pe.get_data(0x01570000 - info.image_base, 0x20000))
     machine = Uc(UC_ARCH_X86, UC_MODE_32)
     machine.mem_map(info.image_base, (pe.OPTIONAL_HEADER.SizeOfImage + 4095) & -4096)
     machine.mem_write(info.image_base, pe.get_memory_mapped_image())
@@ -152,28 +157,31 @@ def main():
     sdk = Path(os.environ.get('ANDROID_SDK_ROOT', Path.home() / 'AppData/Local/Android/Sdk'))
     ndk = Path(os.environ.get('ANDROID_NDK_HOME', sdk / 'ndk/27.2.12479018'))
     clang = ndk / 'toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe'
-    flags = ['--target=aarch64-linux-android29', '-O1', '-DRECOMP_X87_WINDOW', '-DRECOMP_TRACE',
-             '-Iandroid/runtime', '-Iandroid/host', '-Ibuild/host-smoke', '-I' + str(generated)]
-    own = []
-    for index, source in enumerate([ROOT / 'tests/test_lzo_cfg.c', *sorted(generated.glob('*.c'))]):
-        obj = output / f'test-{index}.o'
-        subprocess.run([str(clang), *flags, '-c', str(source), '-o', str(obj)], cwd=ROOT, check=True)
-        own.append('"' + obj.as_posix() + '"')
-    objects = (ROOT / 'build/host-smoke/test-pe-imports.rsp').read_text().splitlines()[1:]
-    objects = [path for path in objects if not path.endswith('/dispatch.o"')]
-    response = output / 'test.rsp'
-    response.write_text('\n'.join(own + objects) + '\n')
+    flags = ['--target=aarch64-linux-android29', '-O2', '-ffunction-sections', '-DRECOMP_X87_WINDOW',
+             '-Iandroid/runtime', '-Iandroid/host', '-I' + str(generated)]
+    core = (ROOT / 'android/host/core.c').read_text(encoding='utf8')
+    start = core.index('VOID_HIDDEN uint32_t g_eax')
+    end = core.index('/* --------------------------------------------------------------- logging */')
+    context = output / 'context.c'
+    context.write_text('#include "host.h"\n' + core[start:end], encoding='utf8')
     binary = output / 'test-lzo-cfg'
-    subprocess.run([str(clang), '--target=aarch64-linux-android29', '-Wl,-z,nostart-stop-gc',
-                    '@' + str(response), '-o', str(binary), '-lm', '-ldl', '-llog', '-landroid',
-                    '-lEGL', '-lGLESv3', '-laaudio', '-lz'], cwd=ROOT, check=True)
+    generated_units = [path for path in generated.glob('*.c') if path.name != 'dispatch.c']
+    subprocess.run([str(clang), *flags, '-Wl,--gc-sections', '-Wl,--wrap=sub_01579230',
+                    str(ROOT / 'tests/test_lzo_cfg.c'), str(context), *map(str, sorted(generated_units)),
+                    '-o', str(binary)], cwd=ROOT, check=True)
     adb = [str(sdk / 'platform-tools/adb.exe'), '-s', os.environ['UT3_TEST_ANDROID']]
-    remote = '/data/local/tmp/ut3-test-lzo-cfg'
-    for local, target in ((binary, remote), (image, remote + '.exe'), (vector_file, remote + '.bin')):
-        subprocess.run([*adb, 'push', str(local), target], check=True)
-    subprocess.run([*adb, 'shell', 'chmod', '755', remote], check=True)
-    subprocess.run([*adb, 'shell', remote, remote + '.exe', remote + '.bin'], check=True)
-    (ROOT / 'research/lzo-cfg-blocker.json').write_text(json.dumps({
+    remote = '/data/local/tmp/ut3-test-native-lzo-cfg'
+    staged = []
+    try:
+        for local, target in ((binary, remote), (mapped_image, remote + '.image'), (vector_file, remote + '.bin')):
+            staged.append(target)
+            subprocess.run([*adb, 'push', str(local), target], check=True)
+        subprocess.run([*adb, 'shell', 'chmod', '755', remote], check=True)
+        subprocess.run([*adb, 'shell', remote, remote + '.image', remote + '.bin'], check=True)
+    finally:
+        if staged:
+            subprocess.run([*adb, 'shell', 'rm', '-f', *staged], check=False)
+    (output / 'verification.json').write_text(json.dumps({
         'status': 'PASS', 'device': adb[-1], 'owner': hex(OWNER), 'contract': contract,
         'instructions': function.num_instructions, 'blocks': len(function.blocks), 'external_dispatch_targets': [],
         'all_table_targets_decoded': True, 'executed_table_indices': sorted(seen), 'cases': results,

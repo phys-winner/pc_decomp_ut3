@@ -1230,6 +1230,27 @@ WINAPI_EXPORT(K32, FormatMessageA, 7)
     return void_utf8_to_ga(text, out, size);
 }
 
+/* FormatMessageW trapped. Same text as FormatMessageA, in UTF-16. nSize is
+ * TCHARs. 0x1100 (FROM_SYSTEM|ALLOCATE_BUFFER, nSize 0) is wx sub_1205F090;
+ * the block is the process heap, which LocalFree releases. */
+WINAPI_EXPORT(K32, FormatMessageW, 7)
+{
+    uint32_t flags = ARG(0), id = ARG(2), out = ARG(4), size = ARG(5);
+    char text[128];
+    snprintf(text, sizeof text, "Error %u.\r\n", id);
+    uint32_t chars = (uint32_t)strlen(text);
+    uint32_t need = chars + 1u;
+    if (flags & 0x100u) {
+        uint32_t units = need > size ? need : size;
+        uint32_t block = void_heap_alloc(void_process_heap(), units * 2u, 1);
+        void_utf8_to_gw(text, block, need);
+        MEM32(out) = block;
+        return chars;
+    }
+    if (size < need) { void_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    return void_utf8_to_gw(text, out, size);
+}
+
 /* ------------------------------------------------------------- process */
 void void_process_exit(uint32_t code, int run_detach);
 

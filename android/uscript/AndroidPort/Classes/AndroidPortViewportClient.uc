@@ -27,7 +27,6 @@ var transient float NextMenuCheck;
 var transient string PortRequestedPanelPath;
 var transient bool PortStartupLoginHandled;
 var transient bool PortStartupCDKeyHandled;
-var transient float NextStartupLoginCheck;
 var transient UIObject PortScrollTarget;
 // -8..8 rows, or a pointer request: 64 begins pointing (each Tick the row
 // under the cursor is highlighted), 65 taps the option row under the cursor.
@@ -48,6 +47,11 @@ var transient Weapon PortWeaponPreview;
 // 8192 Scorpion driver: axial steering dead zone prevents slight stick drift locking its wheels.
 // 16384 the original weapon is in its firing state, including after a fire button was released.
 var transient int PortVehicleFlags;
+var transient int PortMuteGamepad;
+// Counts attempts to enable OpenAL (AAudio / EAX) where the launcher says this Android lacks it
+// (AndroidPortDataStore.OpenALAvailable). The host reads it like the fields above and shows the
+// Android message; the option itself stays off.
+var transient int PortOpenALRequest;
 // Console look steering (UTVehicle.SetInputs for UTVC_Simple): the steering
 // toward the view and the vehicle's own reverse threshold and stick scale.
 var transient float PortSteer;
@@ -92,6 +96,7 @@ var transient int PortComboWait;
 // A press beside the settings tabs, on the tab it is nearest to; -1 none.
 var transient int PortTabPress;
 var transient UTUIButtonBarButton PortButtonPress;
+var transient UIComboBox PortComboPress;
 var transient bool PortTabsHooked;
 // The mouse cursor drawn transparent, the skin it came from and its style.
 var transient UITexture PortHiddenCursor;
@@ -178,7 +183,8 @@ function UpdatePortInputContext()
     local UIScene CurrentScene;
     local bool bCapturingUI;
     local name ConsoleState;
-    local int PreviousEpoch;
+    local int PreviousEpoch, VibrationSetting, VibrationValue;
+    local OnlineProfileSettings Profile;
     PreviousEpoch = PortInputEpoch;
     CurrentWorld = GetCurrentWorldInfo();
     if (GamePlayers.Length > 0 && GamePlayers[0] != None)
@@ -186,6 +192,15 @@ function UpdatePortInputContext()
         CurrentController = GamePlayers[0].Actor;
         if (CurrentController != None && !CurrentController.bDeleteMe)
             CurrentPawn = CurrentController.Pawn;
+    }
+    PortMuteGamepad = 0;
+    if (CurrentController != None && CurrentController.OnlinePlayerData != None
+        && CurrentController.OnlinePlayerData.ProfileProvider != None)
+    {
+        Profile = CurrentController.OnlinePlayerData.ProfileProvider.Profile;
+        if (Profile != None && Profile.GetProfileSettingId('ControllerVibration', VibrationSetting)
+            && Profile.GetProfileSettingValueId(VibrationSetting, VibrationValue) && VibrationValue == 0)
+            PortMuteGamepad = 1;
     }
     if (UIController != None && UIController.SceneClient != None)
     {
@@ -212,6 +227,7 @@ function UpdatePortInputContext()
         PortScrolledOptions = None;
         PortTabPress = -1;
         PortButtonPress = None;
+        PortComboPress = None;
         PortCommandPress = 0;
         PortWeaponRequest = 0;
         PortWeaponPreview = None;
@@ -576,6 +592,7 @@ function HandlePortScrollRequest()
     local UTGameInteraction Interaction;
     local UTUIOptionList Options;
     local UIList List;
+    local UIComboBox Combo;
     local UTSimpleList Simple;
     local UIScreenObject Ancestor;
     Target = PortScrollTarget;
@@ -595,6 +612,15 @@ function HandlePortScrollRequest()
         || UIController == None || UIController.SceneClient == None)
         return;
     Interaction = UTGameInteraction(UIController);
+    // The popup can cover a row that the original engine still reports as the hover target.
+    if (Steps == 64)
+    {
+        Combo = PortComboAtCursor();
+        if (Combo != None)
+            Target = Combo.ComboList;
+    }
+    else if (PortHovering && PortDragTarget != None)
+        Target = PortDragTarget;
     if (Interaction == None || !Interaction.ShouldProcessUIInput()
         || Target.GetScene() != UIController.SceneClient.GetActiveScene()
         || !Target.IsVisible() || !Target.IsEnabled(0))
@@ -624,7 +650,10 @@ function HandlePortScrollRequest()
         return;
     if (Steps == 65)
     {
-        if (Options != None)
+        Combo = PortComboAtCursor();
+        if (Combo != None && !PortDragMoved)
+            ChoosePortComboItem(Combo);
+        else if (Options != None)
             TapPortOption(Options);
         return;
     }
@@ -830,6 +859,58 @@ static function vector PortCursor(UIScreenObject Widget)
     return Position;
 }
 
+function UIComboBox PortComboAtCursor()
+{
+    local UIScene Scene;
+    local array<UIObject> Children;
+    local UIComboBox Combo;
+    local int Index;
+    if (UIController == None || UIController.SceneClient == None)
+        return None;
+    Scene = UIController.SceneClient.GetActiveScene();
+    if (Scene == None)
+        return None;
+    Children = Scene.GetChildren(true);
+    for (Index = Children.Length - 1; Index >= 0; --Index)
+    {
+        Combo = UIComboBox(Children[Index]);
+        if (Combo != None && Combo.IsVisible() && Combo.IsEnabled(0)
+            && Combo.ComboList != None && Combo.ComboList.IsVisible()
+            && PortComboItemAtCursor(Combo.ComboList) != INDEX_NONE)
+            return Combo;
+    }
+    return None;
+}
+
+static function int PortComboItemAtCursor(UIList List)
+{
+    local vector Cursor;
+    local float Height;
+    local int Row, Item;
+    Cursor = PortCursor(List);
+    Height = List.GetRowHeight();
+    if (Cursor.X < 0 || Cursor.X >= List.GetBounds(UIORIENT_Horizontal, EVALPOS_PixelViewport)
+        || Cursor.Y < 0 || Height <= 0)
+        return INDEX_NONE;
+    // The popup's painted rows extend past its layout rectangle.
+    Row = int(Cursor.Y / Height);
+    Item = List.TopIndex + Row;
+    if (Row >= List.GetMaxNumVisibleRows() || Item >= List.GetItemCount())
+        return INDEX_NONE;
+    return Item;
+}
+
+static function ChoosePortComboItem(UIComboBox Combo)
+{
+    local int Index;
+    Index = PortComboItemAtCursor(Combo.ComboList);
+    if (Index != INDEX_NONE)
+    {
+        Combo.ComboList.SetIndex(Index);
+        Combo.ListItemSelected(Combo.ComboList, 0);
+    }
+}
+
 /**
  * The option row under the cursor, by the original drag test of
  * UTUIOptionList.CheckAndUpdateDragging; -2 above the list, -3 below it,
@@ -957,7 +1038,9 @@ function TapPortOption(UTUIOptionList Options)
     Check = UICheckbox(Option);
     Button = UTUIOptionButton(Option);
     Combo = UIComboBox(Option);
-    if (Check != None)
+    if (Check != None && !Check.IsChecked() && PortOpenALBlocked(Options, Index))
+        ++PortOpenALRequest;
+    else if (Check != None)
         Check.SetValue(!Check.IsChecked(), 0);
     else if (Combo != None)
     {
@@ -1088,8 +1171,8 @@ function UTUIButtonBarButton PortNearButtonBar()
             RowBottom = FMax(RowBottom, Bottom);
             RowLeft = FMin(RowLeft, Left);
             RowRight = FMax(RowRight, Right);
-            Distance = X < Left ? Left - X : (X > Right ? X - Right : 0.0);
-            CenterDistance = Abs(X - (Left + Right) * 0.5);
+            Distance = Square(X - FClamp(X, Left, Right)) + Square(Y - FClamp(Y, Top, Bottom));
+            CenterDistance = Square(X - (Left + Right) * 0.5) + Square(Y - (Top + Bottom) * 0.5);
             if (Distance < BestDistance || (Distance == BestDistance && CenterDistance < BestCenter))
             {
                 Best = Button;
@@ -1136,6 +1219,7 @@ function bool PortTabKey(int ControllerId, name Key, EInputEvent EventType, floa
     local UITabPage Page;
     local UITabButton Button;
     local UTUIButtonBarButton BarButton;
+    local UIComboBox Combo;
     local int Index;
     local int X, Y, Hit;
     if (Key != 'LeftMouseButton' || PortInputMode != 2)
@@ -1162,6 +1246,14 @@ function bool PortTabKey(int ControllerId, name Key, EInputEvent EventType, floa
     Tabs = PortActiveTabs();
     if (EventType == IE_Released)
     {
+        Combo = PortComboPress;
+        PortComboPress = None;
+        if (Combo != None)
+        {
+            if (Combo == PortComboAtCursor() && !PortDragMoved)
+                ChoosePortComboItem(Combo);
+            return true;
+        }
         BarButton = PortButtonPress;
         PortButtonPress = None;
         if (BarButton != None)
@@ -1186,6 +1278,9 @@ function bool PortTabKey(int ControllerId, name Key, EInputEvent EventType, floa
     }
     if (EventType != IE_Pressed && EventType != IE_DoubleClick)
         return false;
+    PortComboPress = PortComboAtCursor();
+    if (PortComboPress != None)
+        return true;
     PortButtonPress = PortNearButtonBar();
     if (PortButtonPress != None)
         return true;
@@ -1318,48 +1413,46 @@ function HandlePortMenuRequest(float DeltaTime)
         PortRequestedPanelPath = PathName(OpenedScene);
 }
 
-function HandlePortStartupLogin(float DeltaTime)
+event bool Init(out string OutError)
 {
-    local UIScene ActiveScene;
-    local UTUIFrontEnd_LoginScreen Login;
-    local UTGameInteraction Interaction;
+    if (!Super.Init(OutError))
+        return false;
+    // The stock menu reads this during its opening animation, before viewport Tick.
+    if (!class'UTUIFrontEnd_LoginScreen'.default.bAutoLogin)
+        class'UIRoot'.static.SetDataStoreStringValue("<Registry:ShownLoginScreen>", "1");
+    return true;
+}
+
+function HandlePortStartupLogin()
+{
+    local UTUIFrontEnd_MainMenu Menu;
+    local OnlinePlayerInterface Player;
     local OnlineAccountInterface Account;
-    local string LoginShown, LoginChanging;
-    if (PortStartupLoginHandled || UIController == None || UIController.SceneClient == None)
+    local byte ControllerId;
+    local string LocalName;
+    if (PortStartupLoginHandled || UIController == None || UIController.SceneClient == None ||
+        GamePlayers.Length == 0 || !class'UIInteraction'.static.IsMenuLevel())
         return;
-    NextStartupLoginCheck -= DeltaTime;
-    if (NextStartupLoginCheck > 0)
-        return;
-    NextStartupLoginCheck = 0.25;
-    Interaction = UTGameInteraction(UIController);
-    if (Interaction == None || !Interaction.ShouldProcessUIInput())
-        return;
-    ActiveScene = UIController.SceneClient.GetActiveScene();
-    if (ActiveScene == None || !ActiveScene.IsInitialized())
-        return;
-    Login = UTUIFrontEnd_LoginScreen(ActiveScene);
-    if (Login == None)
+    if (class'UTUIFrontEnd_LoginScreen'.default.bAutoLogin)
     {
-        // A completed startup must not automate later, manually opened logins.
-        if (UTUIFrontEnd_MainMenu(ActiveScene) != None
-            && ActiveScene.GetDataStoreStringValue("<Registry:ShownLoginScreen>", LoginShown)
-            && LoginShown == "1")
-            PortStartupLoginHandled = true;
+        PortStartupLoginHandled = true;
         return;
     }
-    if (Login.GetPlayerOwner() == None || Login.UserNameEditBox == None
-        || Login.PasswordEditBox == None || Login.SavePasswordCheckBox == None
-        || Login.AutoLoginCheckBox == None || Login.bLoginOnShow)
-        return;
-    if (Login.GetDataStoreStringValue("<Registry:bChangingLoginStatus>", LoginChanging)
-        && LoginChanging == "1")
-        return;
-    Account = Login.GetAccountInterface();
-    if (Account == None || !Account.IsKeyValid())
+    Account = class'UTUIScene'.static.GetAccountInterface();
+    Player = class'UTUIScene'.static.GetPlayerInterface();
+    if (Account == None || Player == None || !Account.IsKeyValid())
         return;
     PortStartupLoginHandled = true;
-    // Use the original local-login route, including its ordinary error handling.
-    Login.OnPlayOffline();
+    // Keep the stock offline profile without opening the sign-in scene or its modal dialog.
+    ControllerId = GamePlayers[0].ControllerId;
+    if (class'UTUIFrontEnd_LoginScreen'.default.PlayerNames.Length > 0)
+        LocalName = class'UTUIFrontEnd_LoginScreen'.default.PlayerNames[0];
+    if (Player.GetLoginStatus(ControllerId) == LS_NotLoggedIn && Player.Login(ControllerId, LocalName, "", true))
+    {
+        Menu = UTUIFrontEnd_MainMenu(UIController.SceneClient.GetActiveScene());
+        if (Menu != None && Menu.IsInitialized())
+            Menu.SetupButtonBar();
+    }
 }
 
 function bool PreparePortStores()
@@ -1553,10 +1646,19 @@ function PortOptionState(UIScreenObject Sender, int PlayerIndex, UIState NewlyAc
     }
 }
 
+/** The original Hardware OpenAL row, while this Android version cannot run OpenAL (AAudio / EAX). */
+function bool PortOpenALBlocked(UTUIOptionList Options, int Index)
+{
+    return PortStore != None && !PortStore.OpenALAvailable && Options != None && Index >= 0
+        && Index < Options.GeneratedObjects.Length
+        && Options.GeneratedObjects[Index].OptionProviderName == 'HardwareOpenAL';
+}
+
 function PreparePortWidgets()
 {
     local array<UIObject> Children;
     local UTUIOptionList Options;
+    local UICheckbox Check;
     local UIComboBox Combo;
     local UTUIDataProvider_MenuOption Provider;
     local UILabel Label;
@@ -1589,6 +1691,14 @@ function PreparePortWidgets()
                     {
                         Provider.CustomFriendlyName = PortStore.OpenALCaption;
                         FeatureDescription = PortStore.OpenALDescription;
+                        // A gamepad or key toggles the box itself: it goes back off and the host is asked
+                        // for the message, as for a tap.
+                        Check = UICheckbox(Options.GeneratedObjects[Index].OptionObj);
+                        if (Check != None && Check.IsChecked() && PortOpenALBlocked(Options, Index))
+                        {
+                            Check.SetValue(false, 0);
+                            ++PortOpenALRequest;
+                        }
                     }
                     else
                         continue;
@@ -1808,7 +1918,7 @@ function bool OnPortMaximumGraphics(UIScreenObject Sender, int PlayerIndex)
 {
     local array<EPossibleVideoSettings> Settings;
     local array<int> Values;
-    local int Index, Widget;
+    local int Index, Widget, DisplayValue;
     if (PortAdvancedScene == None || PortAdvancedScene.OptionsPage == None)
         return false;
     // Apply the original highest quality buckets, then exclude all blur and bloom.
@@ -1823,6 +1933,7 @@ function bool OnPortMaximumGraphics(UIScreenObject Sender, int PlayerIndex)
     // Direct flags survive ApplyNewSettings only after the preset is marked Custom (0).
     Settings.Length = 0; Values.Length = 0;
     Settings.AddItem(PVS_WorldDetail); Values.AddItem(0);
+    Settings.AddItem(PVS_DirectionalLightmaps); Values.AddItem(1);
     Settings.AddItem(PVS_EnableMotionBlur); Values.AddItem(0);
     Settings.AddItem(PVS_DepthOfField); Values.AddItem(0);
     Settings.AddItem(PVS_Bloom); Values.AddItem(0);
@@ -1830,8 +1941,11 @@ function bool OnPortMaximumGraphics(UIScreenObject Sender, int PlayerIndex)
     PortAdvancedScene.SetVideoSettingValueArray(Settings, Values);
     for (Index = 0; Index < PortAdvancedScene.SettingWidgetMapping.Length; ++Index)
     {
+        // The engine saves directional lightmaps now but activates them only after restart.
+        DisplayValue = Index == PVS_DirectionalLightmaps ? 1 :
+            PortAdvancedScene.GetVideoSettingValue(EPossibleVideoSettings(Index));
         PortAdvancedScene.SetDataStoreStringValue("<Registry:" $ PortAdvancedScene.SettingWidgetMapping[Index] $ ">",
-            string(PortAdvancedScene.GetVideoSettingValue(EPossibleVideoSettings(Index))));
+            string(DisplayValue));
         Widget = PortAdvancedScene.OptionsPage.OptionList.GetObjectInfoIndexFromName(PortAdvancedScene.SettingWidgetMapping[Index]);
         if (Widget != INDEX_NONE)
             UIDataStoreSubscriber(PortAdvancedScene.OptionsPage.OptionList.GeneratedObjects[Widget].OptionObj).RefreshSubscriberValue();
@@ -1849,6 +1963,7 @@ event Tick(float DeltaTime)
     local UTUIFrontEnd_SettingsPanels Panels;
     local UIScene TemplateScene;
     local UTUITabPage_Options TemplatePage;
+    HandlePortStartupLogin();
     Super.Tick(DeltaTime);
     if (!PortTabsHooked)
     {

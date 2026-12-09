@@ -44,9 +44,10 @@ int main(int argc, char **argv)
     /* A configured mode already in the table must not be enumerated twice. */
     uint32_t count_args[3] = {parent, 0, 22};
     assert(!setenv("UT3_RENDER_WIDTH", "640", 1));
-    assert(method(parent, 6, 3, count_args) == MODE_COUNT);
+    assert(method(parent, 6, 3, count_args) == MODE_COUNT + 6);
     assert(!setenv("UT3_RENDER_WIDTH", "1056", 1));
-    uint32_t count = method(parent, 6, 3, count_args); assert(count == MODE_COUNT + 1);
+    uint32_t count = method(parent, 6, 3, count_args); assert(count == MODE_COUNT + 7);
+    const uint32_t scaled[][2] = {{1390, 632}, {1668, 758}, {1946, 885}, {2224, 1011}, {2502, 1138}, {2784, 1264}};
     uint32_t matches = 0, chosen_w = 0, chosen_h = 0, dx = UINT32_MAX, dy = UINT32_MAX;
     for (uint32_t i = 0; i < count; ++i) {
         memset(GPTR(output), 0xA5, 32);
@@ -55,6 +56,7 @@ int main(int argc, char **argv)
         assert(MEM32(output) == 0xA5A5A5A5 && MEM32(output + 20) == 0xA5A5A5A5);
         uint32_t w = MEM32(output + 4), h = MEM32(output + 8);
         assert(MEM32(output + 12) == 120 && MEM32(output + 16) == 22);
+        if (i > MODE_COUNT) assert(w == scaled[i - MODE_COUNT - 1][0] && h == scaled[i - MODE_COUNT - 1][1]);
         if (w == 1056 && h == 480) ++matches;
         uint32_t x = (uint32_t)abs((int)w - 1056), y = (uint32_t)abs((int)h - 480);
         /* Exact original 0158B74B/753 + 0158B775/777 admission comparisons. */

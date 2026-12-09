@@ -12,6 +12,7 @@ static int owned=1,calls,reads,expected_entered,view_calls,direct,scope_case;
 
 static uint32_t denied,readonly;
 static float initial_args[4],expected_half;
+static float expected_weapon_fov;
 static uint32_t original_near_slot;
 typedef struct { void_regs regs;uint16_t segments[6];uint32_t gs,es;ptrdiff_t base;
     double fp[RECOMP_X87_SLOTS];int64_t integers[RECOMP_X87_SLOTS];int sp;
@@ -85,6 +86,14 @@ void __real_sub_00C85710(void)
     if(scope_case==3) { void_ui_camera_frame_begin();return; }
     void_regs_load(&entry.regs);__wrap_sub_00486270();
 }
+void __real_sub_006BD790(void)
+{
+    float fov;
+    memcpy(&fov, GPTR(g_ecx + 0xB4), sizeof fov);
+    assert(fabsf(fov - expected_weapon_fov) < 0.00001f && errno == E2BIG);
+    g_ecx = 0;
+    errno = EINVAL;
+}
 static void invoke(int entered)
 {
     uint32_t output=g_ecx;
@@ -110,6 +119,24 @@ int main(void)
         expected_half=(float)atan(tan((double)initial_args[0])*(double)sizes[s][0]/sizes[s][1]/(4.0/3.0));
         invoke(wide);if(wide)++scaled;else++bypass;
         fixture(fovs[f]*0.008726646259971648f,sizes[s][0],sizes[s][1],10);g_ecx=STACK+0x148;invoke(0);++bypass;
+    }
+    fixture(0.785398185f, 2340, 1080, 10);
+    expected_half = (float)hor_plus_half_angle(initial_args[0], 2340, 1080);
+    invoke(1);
+    enum { PROXY = 0x40000, VIEW = 0x50000 };
+    put(STACK + 4, VIEW);
+    putf(VIEW + 0x2C, 2340); putf(VIEW + 0x30, 1080);
+    put(VIEW + 0x90, MEM32(MATRIX));
+    put(VIEW + 0xA4, MEM32(MATRIX + 0x14));
+    putf(VIEW + 0xBC, 1);
+    for (unsigned i = 0; i < 3; ++i) {
+        float fov = i == 1 ? 0 : 55;
+        putf(PROXY + 0xB4, fov);
+        if (i == 2) putf(VIEW + 0x90, 0.75f); /* A view without the port's projection. */
+        expected_weapon_fov = i ? fov : (float)(atan(tan(fov * (3.141592653589793 / 360)) * 1.625) * (360 / 3.141592653589793));
+        g_esp = STACK; g_ecx = PROXY; errno = E2BIG;
+        __wrap_sub_006BD790();
+        assert(g_ecx == 0 && errno == EINVAL && !memcmp(GPTR(PROXY + 0xB4), &fov, sizeof fov));
     }
     for(unsigned n=0;n<18;++n) {
         fixture(0.785398185f,2400,1080,10);

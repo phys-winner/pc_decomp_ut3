@@ -33,6 +33,15 @@ import java.util.concurrent.Executors;
 public final class FileBrowserActivity extends Activity {
     static final String MODE = "mode", START = "start", RESULT = "path";
 
+    /** A game hook opens the built-in ZIP browser (The Sims 2: the Extender archive). */
+    public static void pickZip(Activity activity, int request, File near) {
+        Pickers.pick(activity, Pickers.ZIP, request, near, true);
+    }
+
+    public static String pickedPath(Intent data) {
+        return data == null ? null : data.getStringExtra(RESULT);
+    }
+
     private static final class Item {
         final File file;
         final String title, detail;
@@ -69,7 +78,8 @@ public final class FileBrowserActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackground(ui.backdrop());
         root.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8));
-        TextView title = ui.label(Texts.t(this, mode == Pickers.ZIP ? Texts.BROWSER_ZIP : Texts.BROWSER_FOLDER), 20, ui.text);
+        TextView title = ui.label(Texts.t(this, mode == Pickers.ZIP ? Texts.BROWSER_ZIP : mode == Pickers.DRIVER ? Texts.BROWSER_DRIVER
+            : mode == Pickers.GOG ? Texts.GOG_PICK : Texts.BROWSER_FOLDER), 20, ui.text);
         title.setTypeface(ui.titleFont);
         root.addView(title);
         path = ui.label("", 12, ui.muted);
@@ -188,8 +198,10 @@ public final class FileBrowserActivity extends Activity {
                 });
                 for (File child : children) {
                     if (child.getName().startsWith(".")) continue;
+                    String name = child.getName().toLowerCase(Locale.ROOT);
                     if (child.isDirectory()) items.add(new Item(child, child.getName(), null, true));
-                    else if (mode == Pickers.ZIP && child.getName().toLowerCase(Locale.ROOT).endsWith(".zip"))
+                    else if (((mode == Pickers.ZIP || mode == Pickers.DRIVER) && name.endsWith(".zip"))
+                        || (mode == Pickers.DRIVER && name.endsWith(".so")) || (mode == Pickers.GOG && name.endsWith(".exe")))
                         items.add(new Item(child, child.getName(), Texts.size(this, child.length()), false));
                 }
                 if (items.isEmpty()) empty.setText(Texts.t(this, Texts.BROWSER_EMPTY));
@@ -220,7 +232,7 @@ public final class FileBrowserActivity extends Activity {
                     for (Spec.Distribution d : spec.distributions)
                         for (Spec.Part p : d.parts) if (Install.present(p, item.file)) names.add(Texts.of(this, p.title));
                     if (!names.isEmpty()) text = Texts.fmt(this, Texts.HAS_GAME, String.join(", ", names));
-                } else {
+                } else if (mode == Pickers.ZIP) {
                     try (FileInputStream in = new FileInputStream(item.file); Zip zip = new Zip(in.getChannel())) {
                         List<String> names = new ArrayList<>();
                         boolean stored = true;

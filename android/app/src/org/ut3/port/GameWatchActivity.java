@@ -25,7 +25,7 @@ public final class GameWatchActivity extends Activity {
     private boolean returned, shown;
     private int exitCode;
 
-    private File userdata() { return new File(getExternalFilesDir(null), "userdata"); }
+    private File userdata() throws IOException { return new File(UserData.prepare(this), "userdata"); }
     private File session() { return new File(getFilesDir(), "ut3-crash-session.txt"); }
     private String say(String english, String russian) {
         String language = getIntent().getStringExtra("crash.language");
@@ -85,7 +85,10 @@ public final class GameWatchActivity extends Activity {
         }, 650);
     }
 
+    /** Android's own record of how the game process ended (Android 11+); before that the port's native
+     *  journal and the exit code are the whole report. */
     private ApplicationExitInfo exitInfo() {
+        if (Build.VERSION.SDK_INT < 30) return null;
         ActivityManager manager = (ActivityManager)getSystemService(ACTIVITY_SERVICE);
         for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(getPackageName(), 0, 16))
             if (getPackageName().equals(info.getProcessName()) && info.getTimestamp() >= started) return info;

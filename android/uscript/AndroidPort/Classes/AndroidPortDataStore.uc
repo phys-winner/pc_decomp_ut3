@@ -15,6 +15,9 @@ var config array<int> DisplayFps;
 var config string LayoutCaption;
 var config string MaximumGraphicsCaption;
 var config string PhysXCaption, PhysXDescription, OpenALCaption, OpenALDescription;
+// False when the launcher found an Android version below 10 (GameSettings.displayOptions): the original
+// Hardware OpenAL option cannot be switched on there (AndroidPortViewportClient.PortOpenALBlocked).
+var config bool OpenALAvailable;
 
 function EnsureSettings()
 {
@@ -114,6 +117,7 @@ defaultproperties
 {
     LayoutCaption="CONTROL LAYOUT"
     MaximumGraphicsCaption="MAX GRAPHICS"
+    OpenALAvailable=true
     Tag=AndroidPort
     WriteAccessType=ACCESS_WriteAll
     LanguageCodes(0)="INT"

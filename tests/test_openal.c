@@ -77,7 +77,6 @@ int main(void)
     void (*enable_metrics)(int) = dlsym(native_library, "FrostpunkAudio_ProbeEnable");
     int (*get_metrics)(audio_metrics *, uint32_t) = dlsym(native_library, "FrostpunkAudio_GetMetrics");
     assert(enable_metrics && get_metrics);
-    enable_metrics(1);
     uint32_t configured = void_gstrdup("Android OpenAL (AAudio)");
     uint32_t dev = API(alcOpenDevice, 1, configured);
     void_gfree(configured);
@@ -88,6 +87,13 @@ int main(void)
     uint32_t ctx = API(alcCreateContext, 2, dev, attrs);
     assert(ctx && context(ctx) && context(ctx)->native);
     assert(API(alcMakeContextCurrent, 1, ctx) == ALC_TRUE);
+    if (!audio_profile) {
+        nap(80);
+        audio_metrics unprofiled;
+        assert(get_metrics(&unprofiled, sizeof unprofiled));
+        assert(unprofiled.audio_api == 2 && !unprofiled.callbacks && !unprofiled.frames);
+    }
+    enable_metrics(1);
     assert(API(alcGetCurrentContext, 0, 0) == ctx);
     assert(API(alcGetContextsDevice, 1, ctx) == dev);
     assert(N.alcGetCurrentContext() == context(ctx)->native);
@@ -107,6 +113,8 @@ int main(void)
     assert(!API(alGetProcAddress, 1, name)); void_gfree(name);
     name = void_gstrdup("ALC_EXT_EFX");
     assert(API(alcIsExtensionPresent, 2, dev, name)); void_gfree(name);
+    ALenum stop_on_disconnect = N.alGetEnumValue("AL_STOP_SOURCES_ON_DISCONNECT_SOFT");
+    assert(stop_on_disconnect && !N.alIsEnabled(stop_on_disconnect));
     noerror();
 
     uint32_t scratch = void_galloc(96);
@@ -160,6 +168,35 @@ int main(void)
     uint32_t pcm = void_galloc(FRAMES * 2);
     for (unsigned i = 0; i < FRAMES; ++i)
         MEM16(pcm + 2 * i) = (uint16_t)(int16_t)(sin((double)i * 2.0 * 3.14159265358979323846 * 440 / RATE) * 4000);
+    uint32_t half_pcm = void_galloc(FRAMES);
+    for (unsigned i = 0; i < FRAMES / 2; ++i) MEM16(half_pcm + 2 * i) = MEM16(pcm + 4 * i);
+    const char *features[] = {"probe", "EFX", "resampling"};
+    const int compare_order[] = {1, 0, 0, 1};
+    for (unsigned feature = 0; feature < sizeof features / sizeof *features; ++feature) {
+        for (unsigned i = 0; i < sizeof compare_order / sizeof *compare_order; ++i) {
+            int on = compare_order[i], resample = feature != 2 || on;
+            API(alAuxiliaryEffectSloti, 3, slot, AL_EFFECTSLOT_EFFECT, feature != 1 || on ? effect : 0);
+            API(alBufferData, 5, MEM32(ids), AL_FORMAT_MONO16, resample ? half_pcm : pcm,
+                resample ? FRAMES : FRAMES * 2, resample ? RATE / 2 : RATE);
+            API(alSourcei, 3, source, AL_BUFFER, MEM32(ids));
+            API(alSourcei, 3, source, AL_LOOPING, AL_TRUE);
+            enable_metrics(feature == 0 && on);
+            API(alSourcePlay, 1, source);
+            nap(400);
+            struct timespec start, end;
+            assert(!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &start));
+            nap(2000);
+            assert(!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &end));
+            assert(source_integer(source, AL_SOURCE_STATE, scratch + 4) == AL_PLAYING);
+            printf("OpenAL %s %d: %.3f ms process CPU over 2 s\n", features[feature], on,
+                (end.tv_sec - start.tv_sec) * 1000.0 + (end.tv_nsec - start.tv_nsec) / 1.0e6);
+            API(alSourceStop, 1, source);
+            API(alSourcei, 3, source, AL_BUFFER, 0);
+        }
+    }
+    enable_metrics(1);
+    API(alSourcei, 3, source, AL_LOOPING, AL_FALSE);
+    void_gfree(half_pcm);
     for (unsigned i = 0; i < 4; ++i) API(alBufferData, 5, MEM32(ids + 4 * i), AL_FORMAT_MONO16, pcm, FRAMES * 2, RATE);
     API(alSourceQueueBuffers, 3, source, 4, ids);
     API(alSourcePlay, 1, source);

@@ -77,7 +77,6 @@ static void script(uint32_t records)
 
 /* ---------------------------------------------------------- the mirror */
 static d3d_device dev;
-uint32_t d3d_constant_generation;
 
 static void mutate(void)
 {
@@ -85,8 +84,9 @@ static void mutate(void)
     if (what == 0) { uint32_t i = next() % 256; dev.st.rs[i] = next(); D3D_RT_DIRTY(&dev, dev.st.rs[i]); }
     else if (what == 1) {
         uint32_t start = next() % 250, count = 1 + next() % 6;
-        for (uint32_t r = start; r < start + count; ++r) for (int k = 0; k < 4; ++k) dev.st.vs_f[r][k] = (float)next();
-        d3d_rt_dirty(&dev, dev.st.vs_f[start], 16u * count);
+        float values[6][4];
+        for (uint32_t r = 0; r < count; ++r) for (int k = 0; k < 4; ++k) values[r][k] = (float)next();
+        rhi_constants_write(dev.constants, 0, start, count, values, 1);
     } else if (what == 2) { uint32_t t = next() % 512; dev.st.transforms[t][next() % 16] = 1.5f; D3D_RT_DIRTY(&dev, dev.st.transforms[t]); }
     else if (what == 3) { dev.st.textures[next() % 20] = (void *)(uintptr_t)(next() | 1); d3d_rt_dirty(&dev, dev.st.textures, sizeof dev.st.textures); }
     else if (what == 4) { dev.rt[next() % 4] = (d3d_surface *)(uintptr_t)(next() << 4); }
@@ -111,7 +111,7 @@ static void mirror_script(void)
     memset(&dev, 0, sizeof dev);
     dev.pp[0] = 640; dev.frame = 9;
     d3d_rt_device_reset(&dev);
-    uint32_t generation = d3d_constant_generation;
+    uint64_t generation = dev.constants->generation;
     for (int i = 0; i < 20000; ++i) {
         for (int k = next() % 5; k >= 0; --k) mutate();
         d3d_rt_sync_state(&dev);
@@ -119,7 +119,7 @@ static void mirror_script(void)
     }
     d3d_rt_sync(compare_mirror, NULL);
     assert(d3d_rt_device()->pp[0] == 640 && d3d_rt_device()->frame == 9);
-    assert(d3d_constant_generation != generation);   /* constant pieces counted on arrival */
+    assert(dev.constants->generation != generation); /* canonical writes advanced the producer */
 }
 
 /* ------------------------------------------------------------ runtime */

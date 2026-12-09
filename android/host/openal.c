@@ -4,11 +4,38 @@
 #include "host.h"
 #include <AL/al.h>
 #include <AL/alc.h>
+#include <AL/alext.h>
 #include <AL/efx.h>
 #include "../../reference/audio-runtime/rebuild/android/audio/metrics.h"
 #include <dlfcn.h>
 #include <strings.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <android/api-level.h>
+#endif
+
+/* The hardware OpenAL mode (EAX/EFX effects) is offered from Android 10 (API 29), the owner's decision of
+ * 24 November 2026. Below that the game sees only "Generic Software": the device list has no hardware
+ * entry, a saved choice of one is opened as Generic Software, and the player is told why (GameActivity
+ * shows the message once per start). userdata/openal-effects-api holds another threshold for a check. */
+extern void void_android_openal_refused(void) __attribute__((weak));
+static int openal_effects_supported(void)
+{
+    static int supported = -1;
+    if (supported < 0) {
+        int need = 29, api = 10000;
+#ifdef __ANDROID__
+        api = android_get_device_api_level();
+#endif
+        char path[1100];
+        snprintf(path, sizeof path, "%s/openal-effects-api", void_data_dir());
+        FILE *f = fopen(path, "rb");
+        if (f) { if (fscanf(f, "%d", &need) != 1) need = 29; fclose(f); }
+        supported = api >= need;
+        void_log("[openal] EAX/EFX hardware mode %s: Android API %d, needed %d", supported ? "offered" : "not offered", api, need);
+    }
+    return supported;
+}
 #include <unistd.h>
 _Static_assert(sizeof(ALint)==4 && sizeof(ALuint)==4 && sizeof(ALsizei)==4 && sizeof(ALenum)==4,"AL scalar ABI");
 _Static_assert(sizeof(ALboolean)==1 && sizeof(ALCboolean)==1 && sizeof(ALfloat)==4 && sizeof(ALdouble)==8,"AL float/boolean ABI");
@@ -180,16 +207,17 @@ static void load_native(void)
     native_get_metrics=(__typeof__(native_get_metrics))dlsym(native_library,"FrostpunkAudio_GetMetrics");
     if (!native_pause || !native_resume || !native_reopen || !native_eax_set || !native_eax_get) ++missing;
     native_ok=!missing;
-    if(native_ok && native_probe_enable)native_probe_enable(1);
     char profile[1100];snprintf(profile,sizeof profile,"%s/audio-profile",void_data_dir());
     audio_profile=access(profile,F_OK)==0;
+    /* The callback probe reads all samples and queries the driver once per burst. */
+    if(native_ok && native_probe_enable)native_probe_enable(audio_profile);
     void_log("[openal] pinned native library %s (85 core + 33 EFX + EAX 1-5, real Oboe/AAudio)",native_ok?"loaded":"incomplete");
 }
 
 typedef struct audio_device {
     uint32_t token; ALCdevice *native; int capture, frame_bytes; ALCenum error;
     struct audio_device *next;
-    int effects;
+    int effects, reopen_pending;
 } audio_device;
 typedef struct audio_context {
     uint32_t token; ALCcontext *native; audio_device *device; ALenum error;
@@ -236,7 +264,7 @@ static uint32_t wrap_device(ALCdevice *native,int capture,int frame_bytes)
     if(!native) return 0;
     audio_device *d=calloc(1,sizeof *d);uint32_t id=token();
     if(!d || !id) { free(d); if(capture) N.alcCaptureCloseDevice(native);else N.alcCloseDevice(native);alc_error(NULL,ALC_OUT_OF_MEMORY);return 0; }
-    *d=(audio_device){id,native,capture,frame_bytes,0,devices,0};devices=d;
+    *d=(audio_device){.token=id,.native=native,.capture=capture,.frame_bytes=frame_bytes,.next=devices};devices=d;
     if(!capture && (audio_paused || (void_audio_pause_state && (void_audio_pause_state() & 1u)))) native_pause(native);
     ++device_opens;void_log("[openal] real %s device %08X: %s",capture?"capture":"playback",id,N.alcGetString(native,ALC_DEVICE_SPECIFIER));return id;
 }
@@ -329,6 +357,34 @@ static uint32_t extension_string(const char *native,int alc)
 }
 static uint32_t guest_proc(const char *name);
 
+static int reopen_playback(audio_device *d)
+{
+    ALCenum prior = N.alcGetError(d->native);
+    if (!d->error) d->error = prior;
+    void_native_worker_affinity_begin();
+    ALCboolean reopened = native_reopen(d->native, NULL, NULL);
+    void_native_worker_affinity_end();
+    ALCenum error = N.alcGetError(d->native);
+    d->reopen_pending = !reopened || error != ALC_NO_ERROR;
+    return !d->reopen_pending;
+}
+
+/* Oboe closes disconnected streams. Reopen from the frame thread. */
+void ut3_openal_recover(void)
+{
+    pthread_mutex_lock(&bridge_lock);
+    if (native_ok && !audio_paused) for (audio_device *d = devices; d; d = d->next) {
+        if (d->capture) continue;
+        ALCint connected = ALC_TRUE;
+        N.alcGetIntegerv(d->native, ALC_CONNECTED, 1, &connected);
+        if (connected && !d->reopen_pending) continue;
+        int retry = d->reopen_pending;
+        if (reopen_playback(d)) void_log("[openal] playback reopened after output disconnect");
+        else if (!retry) void_log("[openal] playback reopen failed, retrying");
+    }
+    pthread_mutex_unlock(&bridge_lock);
+}
+
 /* Private Android lifecycle hooks: no guest calls or context ownership switch. */
 void ut3_openal_pause(int paused)
 {
@@ -340,7 +396,7 @@ void ut3_openal_pause(int paused)
         if(audio_paused)native_pause(d->native);
         else if(resume) {
             /* A background AAudio stream may disconnect; reopen the output while retaining contexts, buffers and sources. */
-            if(!native_reopen(d->native,NULL,NULL))void_log("[openal] cannot reopen playback on resume");
+            if(!reopen_playback(d))void_log("[openal] cannot reopen playback on resume");
             native_resume(d->native);
         }
         ALCenum error=N.alcGetError(d->native);
@@ -355,11 +411,15 @@ void ut3_openal_log_stats(void)
         (unsigned long long)device_opens,(unsigned long long)context_creates,(unsigned long long)buffers_generated,(unsigned long long)upload_bytes,
         (unsigned long long)nonzero_uploads,(unsigned long long)source_plays,(unsigned long long)observed_al_errors,audio_paused);
     FrostpunkAudioMetrics metrics={0};
-    if(native_get_metrics && native_get_metrics(&metrics,sizeof metrics) && metrics.struct_bytes==sizeof metrics)
-        void_log("[openal] AAudio api=%d state=%d callbacks=%llu frames=%llu nonzero=%llu nonfinite=%llu peak=%.6g xruns=%d device=%d rate=%d channels=%d",
-            metrics.audio_api,metrics.stream_state,(unsigned long long)metrics.callbacks,(unsigned long long)metrics.frames,
-            (unsigned long long)metrics.nonzero_samples,(unsigned long long)metrics.nonfinite_samples,metrics.peak_abs,
-            metrics.xruns,metrics.device_id,metrics.sample_rate,metrics.channels);
+    if(native_get_metrics && native_get_metrics(&metrics,sizeof metrics) && metrics.struct_bytes==sizeof metrics) {
+        if(audio_profile)
+            void_log("[openal] AAudio api=%d state=%d callbacks=%llu frames=%llu nonzero=%llu nonfinite=%llu peak=%.6g xruns=%d device=%d rate=%d channels=%d cpu_ms=%.2f",
+                metrics.audio_api,metrics.stream_state,(unsigned long long)metrics.callbacks,(unsigned long long)metrics.frames,
+                (unsigned long long)metrics.nonzero_samples,(unsigned long long)metrics.nonfinite_samples,metrics.peak_abs,
+                metrics.xruns,metrics.device_id,metrics.sample_rate,metrics.channels,(double)metrics.render_cpu_ns/1e6);
+        else if(metrics.audio_api)
+            void_log("[openal] AAudio api=%d device=%d rate=%d channels=%d",metrics.audio_api,metrics.device_id,metrics.sample_rate,metrics.channels);
+    }
     /* The busiest entries since the last stats line (by native time when profiled, else by calls). */
     static uint64_t last_log;
     uint64_t now=audio_clock(),span=last_log?now-last_log:0;last_log=now;
@@ -803,7 +863,14 @@ AUDIO_EXPORT(alcCreateContext,0,0)
 
 AUDIO_EXPORT(alcMakeContextCurrent,0,0)
 {
-    audio_context *c=context(ARG(0));if(ARG(0)&&!c)return 0;return (uint8_t)N.alcMakeContextCurrent(c?c->native:NULL);
+    audio_context *c = context(ARG(0));
+    if (ARG(0) && !c) return 0;
+    if (!N.alcMakeContextCurrent(c ? c->native : NULL)) return 0;
+    if (c && N.alIsExtensionPresent("AL_SOFTX_hold_on_disconnect")) {
+        /* Preserve active voices and queued buffers through AAudio route changes. */
+        N.alDisable(N.alGetEnumValue("AL_STOP_SOURCES_ON_DISCONNECT_SOFT"));
+    }
+    return 1;
 }
 
 AUDIO_EXPORT(alcProcessContext,0,0)
@@ -836,6 +903,11 @@ AUDIO_EXPORT(alcOpenDevice,0,0)
 {
     const char *name=text(ARG(0),1,NULL);if(ARG(0)&&!name)return 0;
     int effects=!name || strcasecmp(name,"Generic Software");
+    if(effects && !openal_effects_supported()) {
+        void_log("[openal] hardware OpenAL requested (%s) on an Android version without it: Generic Software is used",name?name:"default device");
+        effects=0;
+        if(void_android_openal_refused)void_android_openal_refused();
+    }
     if(name && (!strcasecmp(name,"Generic Software") || !strcmp(name,"Android OpenAL (AAudio)")))name=NULL;
     void_native_worker_affinity_begin();
     ALCdevice *native=N.alcOpenDevice(name);
@@ -884,8 +956,10 @@ AUDIO_EXPORT(alcGetEnumValue,0,0)
 AUDIO_EXPORT(alcGetString,0,0)
 {
     audio_device *d=device(ARG(0));if(ARG(0)&&!d)return 0;ALCenum param=ARG(1);const char *value=N.alcGetString(d?d->native:NULL,param);
-    if(!d && (param==ALC_DEVICE_SPECIFIER || param==0x1013))return intern("Generic Software\0Android OpenAL (AAudio)\0",1);
-    if(!d && (param==ALC_DEFAULT_DEVICE_SPECIFIER || param==0x1012))return intern("Android OpenAL (AAudio)",0);
+    if(!d && (param==ALC_DEVICE_SPECIFIER || param==0x1013))
+        return openal_effects_supported()?intern("Generic Software\0Android OpenAL (AAudio)\0",1):intern("Generic Software\0",1);
+    if(!d && (param==ALC_DEFAULT_DEVICE_SPECIFIER || param==0x1012))
+        return intern(openal_effects_supported()?"Android OpenAL (AAudio)":"Generic Software",0);
     if(d && !d->capture && param==ALC_DEVICE_SPECIFIER)return intern(d->effects?"Android OpenAL (AAudio)":"Generic Software",0);
     if(d && !d->effects && param==ALC_EXTENSIONS)return intern("ALC_ENUMERATION_EXT ALC_ENUMERATE_ALL_EXT",0);
     if(param==ALC_EXTENSIONS)return extension_string(value,1);

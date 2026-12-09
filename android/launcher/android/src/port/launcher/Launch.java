@@ -12,6 +12,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.view.Gravity;
@@ -31,7 +32,9 @@ import java.util.regex.Pattern;
  *  library); the game's activity calls {@link #attach} first (paths, options and update in the
  *  PORT_* environment for native code), {@link #failed} when it refuses to start (files, access,
  *  preparation), {@link #firstFrame} once the game shows a picture, and {@link #exited} when the
- *  game ends. A start that never reached its first frame tells the launcher the renderer failed. */
+ *  game ends. When the selected renderer fails the game calls {@link #rendererFailed} (or the native
+ *  renderer_failure.h) instead of switching renderers: the launcher offers the next one of its list. A start
+ *  that never reached its first frame without saying why tells the launcher the renderer may have failed. */
 public final class Launch {
     public static final String EXTRA_DISTRIBUTION = "launcher.distribution", EXTRA_RENDERER = "renderer",
         EXTRA_SKIP_INTRO = "skipIntro", EXTRA_PLAY = "launcher.play";
@@ -42,7 +45,10 @@ public final class Launch {
     private final Spec spec;
     private final Spec.Distribution distribution;
     private boolean reached;
-    private static boolean migrated;
+    private static volatile boolean migrated;
+    private static volatile String monitoredEdition;
+    /** SystemClock.elapsedRealtime of this process's first presented frame (firstFrame); 0: none yet. */
+    private static volatile long presentedAt;
 
     private Launch(Activity activity, Spec spec, Spec.Distribution distribution) {
         this.activity = activity;
@@ -56,26 +62,93 @@ public final class Launch {
     public static Launch attach(Activity activity) {
         Spec spec = Spec.get(activity);
         migrate(activity, PortHooks.of(activity));
-        String id = activity.getIntent().getStringExtra(EXTRA_DISTRIBUTION);
-        Spec.Distribution d = id != null ? spec.distribution(id) : null;
-        if (d == null) {
-            /* Started by a tool (am start) or the game's own restart: the distribution of this activity. */
-            for (Spec.Distribution each : spec.distributions)
-                if (each.activity.equals(activity.getClass().getName())) { d = each; break; }
-        }
-        if (d == null) d = spec.distributions.get(0);
+        Spec.Distribution d = distributionOf(activity, spec);
         Launch launch = new Launch(activity, spec, d);
+        monitor(activity.getApplicationContext(), d, launch.renderer());
+        Texts.reset();
         launch.environment();
         return launch;
     }
 
+    /** The distribution the launcher started this activity for; started by a tool (am start) or by the
+     *  game's own restart: the distribution of this activity's class. */
+    private static Spec.Distribution distributionOf(Activity activity, Spec spec) {
+        String id = activity.getIntent() != null ? activity.getIntent().getStringExtra(EXTRA_DISTRIBUTION) : null;
+        Spec.Distribution d = id != null ? spec.distribution(id) : null;
+        if (d == null) {
+            for (Spec.Distribution each : spec.distributions)
+                if (each.activity.equals(activity.getClass().getName())) { d = each; break; }
+        }
+        return d != null ? d : spec.distributions.get(0);
+    }
+
+    private static synchronized void monitor(Context context, Spec.Distribution distribution, String renderer) {
+        String edition = distribution.id;
+        File dir = State.folder(context);
+        String pid = Integer.toString(android.os.Process.myPid());
+        String build = build(context);
+        Properties record = State.read(context, State.launch(edition));
+        if (!build.equals(record.getProperty("build")) || !pid.equals(record.getProperty("pid", pid)))
+            recordStart(dir, edition, build, renderer);
+        boolean first = monitoredEdition == null;
+        monitoredEdition = edition;
+        if (first) {
+            Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+                try {
+                    StackTraceElement[] trace = error.getStackTrace();
+                    String site = trace.length == 0 ? "" : " at " + trace[0];
+                    State.put(context, State.launch(monitoredEdition), "javaCrash", error.getClass().getName() + site);
+                } finally {
+                    if (previous != null) previous.uncaughtException(thread, error);
+                }
+            });
+        }
+        String process = process(context, distribution);
+        State.update(dir, State.launch(edition), values -> {
+            values.setProperty("pid", pid);
+            if (process != null) values.setProperty("process", process);
+        });
+    }
+
+    public void recordRenderer(String renderer) {
+        State.put(activity, State.launch(distribution.id), "renderer", renderer);
+        set("PORT_RENDERER", renderer);
+    }
+
     public String distribution() { return distribution.id; }
 
+    public String archiveProblem() {
+        return archiveUnavailable ? Texts.t(activity, Texts.ARCHIVE_UNAVAILABLE) : null;
+    }
+
     /** The launcher's language for the game's own messages: "en", "ru", "de" or "pl". */
-    public String language() { return Texts.language(activity); }
+    public String language() { return language(activity); }
+
+    public static String language(Context context) { return Texts.language(context); }
+
+    /** The language the player picked in the launcher ("en", "ru", "de", "pl"), or null when the launcher follows
+     *  the system. A port whose game text has one fixed language can show its in-game words in that language
+     *  unless the player picked another one. */
+    public String chosenLanguage() {
+        String chosen = State.read(activity, State.CHOICES).getProperty("language", "");
+        return chosen.isEmpty() ? null : chosen;
+    }
 
     /** The renderer the launcher chose for this start; null when started without the launcher. */
     public String renderer() { return activity.getIntent().getStringExtra(EXTRA_RENDERER); }
+
+    public boolean mightNeedTextureConversion() {
+        Spec.Mode mode = spec.mode(renderer() != null ? renderer() : spec.defaultMode);
+        return mode != null && distribution.readsCache(mode) && Boolean.FALSE.equals(
+              TextureFormats.supports(textureCaps(activity, mode, Gpu.get(activity)), spec.formats(distribution)));
+    }
+
+    static Long textureCaps(Context context, Spec.Mode mode, Gpu gpu) {
+        if (mode == null) return null;
+        if (mode.vulkanKind()) return TextureFormats.vulkan(Probe.report(context), mode.driverKey());
+        return gpu == null ? null : gpu.formats;
+    }
 
     /** A part's folder (the game reads it by path). */
     public File folder(String part) {
@@ -83,16 +156,36 @@ public final class Launch {
         return p == null ? null : Install.folder(activity, spec, distribution, p);
     }
 
+    /** A distribution's configured folder, also available to installation checks in game hooks. */
+    public static File folder(Context context, String distribution, String part) {
+        Spec spec = Spec.get(context);
+        Spec.Distribution d = spec.distribution(distribution);
+        Spec.Part p = d != null ? d.part(part) : null;
+        return p == null ? null : Install.folder(context, spec, d, p);
+    }
+
     /** An option of port.json as the player set it, else its default. */
     public String option(String key) {
-        for (Spec.Option o : spec.options) if (o.key.equals(key)) return option(activity, o);
+        return option(activity, key);
+    }
+
+    public static String option(Context context, String key) {
+        Spec spec = Spec.get(context);
+        for (Spec.Option o : spec.options) if (o.key.equals(key)) return option(context, o);
         return null;
+    }
+
+    /** The player's saved choice, or null if the option still uses its default. */
+    public static String savedOption(Context context, String key) {
+        return State.get(context, State.CHOICES, "option." + key, null);
     }
 
     static String option(Context context, Spec.Option option) {
         if (option.arm64Only && !android.os.Process.is64Bit()) return "0";
-        String saved = State.get(context, State.CHOICES, "option." + option.key, null);
+        String saved = savedOption(context, option.key);
         if (saved != null) return saved;
+        String[] rule = defaultRule(option);
+        if (rule != null) return rule[1];
         if (option.defaultMinRamGiB <= 0) return option.value;
         ActivityManager manager = (ActivityManager)context.getSystemService(Context.ACTIVITY_SERVICE);
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
@@ -104,12 +197,40 @@ public final class Launch {
         return totalMem >= option.defaultMinRamGiB * (1L << 30) ? "1" : "0";
     }
 
+    /** Device detectors of port.json "defaultWhen", public API only. Unknown names never match, so an
+     *  older launcher or a typo falls back to "default". */
+    static boolean detector(String name) {
+        if ("hyperos".equals(name)) return HyperOs.detected();
+        return false;
+    }
+
+    /** The first defaultWhen rule {detector, value} whose detector matches this device, or null. */
+    static String[] defaultRule(Spec.Option option) {
+        for (String[] rule : option.defaultWhen) if (detector(rule[0])) return rule;
+        return null;
+    }
+
+    /** Where option()'s value comes from, for PORT_OPTION_SOURCE_<KEY> and the logs: "saved",
+     *  "default:<detector>" (defaultWhen), "default:ram" (defaultMinRamGiB), "arm64Only" or "default". */
+    static String optionSource(Context context, Spec.Option option) {
+        if (option.arm64Only && !android.os.Process.is64Bit()) return "arm64Only";
+        if (savedOption(context, option.key) != null) return "saved";
+        String[] rule = defaultRule(option);
+        if (rule != null) return "default:" + rule[0];
+        return option.defaultMinRamGiB > 0 ? "default:ram" : "default";
+    }
+
     public boolean skipIntro() {
         return "1".equals(State.get(activity, State.CHOICES, "intro." + distribution.id, distribution.introDefault ? "1" : "0"));
     }
 
+    private boolean archiveUnavailable;
+
     /** PORT_* variables for the game's native code (native/port_env.h): no JNI names involved. */
     private void environment() {
+        set("PORT_CRASH_JOURNAL", crashFile(State.folder(activity), distribution.id).getAbsolutePath());
+        /* native/replacements/renderer_failure.h writes the failed renderer's record here (RendererFailure). */
+        set("PORT_RENDERER_FAILURE", RendererFailure.file(State.folder(activity), distribution.id).getAbsolutePath());
         set("PORT_DISTRIBUTION", distribution.id);
         set("PORT_VERSION_NAME", Updates.installedName(activity));
         set("PORT_VERSION_CODE", Long.toString(Updates.installedCode(activity)));
@@ -121,26 +242,41 @@ public final class Launch {
             File folder = Install.folder(activity, spec, distribution, p);
             set("PORT_PART_" + p.id.toUpperCase(Locale.ROOT), folder.getAbsolutePath());
             String mount = Install.mount(activity, distribution, p);
+            String id = p.id.toUpperCase(Locale.ROOT);
+            set("PORT_MOUNT_" + id, "");
+            set("PORT_MOUNT_FD_" + id, "");
             if (!mount.isEmpty()) {
-                String id = p.id.toUpperCase(Locale.ROOT);
-                set("PORT_MOUNT_" + id, new File(State.folder(activity), "mount-" + distribution.id + "-" + p.id + ".zmi").getAbsolutePath());
                 /* The archive's descriptor, opened here and left open for the process: the game's file
                    layer (native/zipmount.c) reads it in place, whatever provider the archive came from. */
-                try {
-                    android.os.ParcelFileDescriptor fd = mount.startsWith("content:")
-                        ? activity.getContentResolver().openFileDescriptor(android.net.Uri.parse(mount), "r")
-                        : android.os.ParcelFileDescriptor.open(new File(mount), android.os.ParcelFileDescriptor.MODE_READ_ONLY);
-                    if (fd != null) set("PORT_MOUNT_FD_" + id, Integer.toString(fd.detachFd()));
+                File index = Install.archiveIndex(activity, distribution, p);
+                try (android.os.ParcelFileDescriptor fd = Install.openArchive(activity, mount)) {
+                    if (!index.isFile() || !Storage.seekable(fd)) {
+                        archiveUnavailable = true;
+                        continue;
+                    }
+                    set("PORT_MOUNT_" + id, index.getAbsolutePath());
+                    set("PORT_MOUNT_FD_" + id, Integer.toString(fd.detachFd()));
                 } catch (java.io.IOException | RuntimeException e) {
+                    archiveUnavailable = true;
                     android.util.Log.w("Launcher", "archive " + mount + ": " + e);
                 }
             }
         }
-        for (Spec.Option o : spec.options(distribution.id))
-            set("PORT_OPTION_" + o.key.toUpperCase(Locale.ROOT), option(o.key));
+        for (Spec.Option o : spec.options(distribution.id)) {
+            String key = o.key.toUpperCase(Locale.ROOT);
+            set("PORT_OPTION_" + key, option(o.key));
+            /* Whether the value is the player's or a (device-dependent) default: native logs say which. */
+            set("PORT_OPTION_SOURCE_" + key, optionSource(activity, o));
+        }
+        if (spec.separateTextureCache) {
+            File game = folder(distribution.parts.get(0).id);
+            set("PORT_TEXTURE_CACHE_ROOT", Install.textureCacheRoot(activity, spec, distribution, game).getAbsolutePath());
+        }
         /* Empty for the port's own Turnip driver: an earlier start's choice must not linger. */
-        File turnip = TurnipDriver.chosen(activity);
+        File turnip = VulkanDriver.TURNIP.chosen(activity);
         set("PORT_TURNIP_DRIVER", turnip != null ? turnip.getAbsolutePath() : "");
+        File panvk = VulkanDriver.PANVK.chosen(activity);
+        set("PORT_PANVK_DRIVER", panvk != null ? panvk.getAbsolutePath() : "");
         Updates.Info update = Updates.available(activity);
         if (update != null) {
             set("PORT_UPDATE_VERSION", update.versionName);
@@ -161,7 +297,13 @@ public final class Launch {
     public void firstFrame(FrameLayout root) {
         if (reached) return;
         reached = true;
-        State.put(activity, State.launch(distribution.id), "reached", "1");
+        if (presentedAt == 0) presentedAt = SystemClock.elapsedRealtime();
+        String now = Long.toString(System.currentTimeMillis());
+        State.update(activity, State.launch(distribution.id), values -> {
+            values.setProperty("reached", "1");
+            /* When: a GPU device loss within renderers.failureWindowSeconds still counts as the renderer's failure. */
+            if (!values.containsKey("reachedTime")) values.setProperty("reachedTime", now);
+        });
         Updates.Info update = Updates.available(activity);
         if (update == null || root == null) return;
         String shown = State.get(activity, State.UPDATE, "noticed", "");
@@ -195,20 +337,62 @@ public final class Launch {
      *  The renderer is not blamed for it. */
     public void failed(String reason) { recordFailure(State.folder(activity), distribution.id, reason); }
 
+    public void storageFailed(String reason) { recordFailure(State.folder(activity), distribution.id, reason, true); }
+
+    /** The selected renderer failed (owner's decision of 24 November 2026; RendererFailure): it did not start
+     *  (deviceLost false: the driver library is missing or refused, the driver's identity is wrong, creating the
+     *  instance, device, surface, swapchain or EGL context failed, a required feature is missing at run time)
+     *  or the GPU device was lost (deviceLost true: VK_ERROR_DEVICE_LOST, an EGL context loss, a GL robustness
+     *  reset). The game must not switch to another driver or renderer itself. This records the failure for the
+     *  current launch (the renderer as started, the reason, the kind, the time since the first presented frame),
+     *  opens the launcher, which offers the next available renderer of its list, and ends the game's process;
+     *  no crash report is shown for it. Any thread; it does not return. */
+    public static void rendererFailed(Activity activity, String reason, boolean deviceLost) {
+        Spec spec = Spec.get(activity);
+        Spec.Distribution d = distributionOf(activity, spec);
+        File dir = State.folder(activity);
+        String renderer = State.read(dir, State.launch(d.id)).getProperty("renderer");
+        if (renderer == null && activity.getIntent() != null) renderer = activity.getIntent().getStringExtra(EXTRA_RENDERER);
+        if (renderer == null) renderer = Os.getenv("PORT_RENDERER");
+        long presented = presentedAt;
+        long since = presented > 0 ? Math.max(0, SystemClock.elapsedRealtime() - presented) : -1;
+        String kind = deviceLost ? RendererFailure.LOST : RendererFailure.START;
+        android.util.Log.e("Launcher", "renderer failure (" + kind + ", " + renderer + ", " + since + " ms after the first frame): " + reason);
+        try {
+            RendererFailure.write(RendererFailure.file(dir, d.id), android.os.Process.myPid(), kind, renderer,
+                System.currentTimeMillis(), since, reason);
+        } catch (java.io.IOException e) {
+            android.util.Log.w("Launcher", "renderer failure record: " + e);
+        }
+        openLauncher(activity, d.id);
+        activity.finish();
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    /** rendererFailed for this activity. */
+    public void rendererFailed(String reason, boolean deviceLost) { rendererFailed(activity, reason, deviceLost); }
+
     /** The game's native code starts now (after the player fixed what it refused, say): an earlier
      *  refusal of this start no longer applies. */
     public void starting() {
         State.update(activity, State.launch(distribution.id), values -> {
             values.remove("failed");
             values.remove("failedTime");
+            values.remove("storageFailure");
         });
     }
 
     static void recordFailure(File dir, String distribution, String reason) {
+        recordFailure(dir, distribution, reason, false);
+    }
+
+    private static void recordFailure(File dir, String distribution, String reason, boolean storage) {
         String text = reason == null || reason.trim().isEmpty() ? "?" : reason.trim().replace('\n', ' ');
         State.update(dir, State.launch(distribution), values -> {
             values.setProperty("failed", text);
             values.setProperty("failedTime", Long.toString(System.currentTimeMillis()));
+            if (storage) values.setProperty("storageFailure", "1");
+            else values.remove("storageFailure");
         });
     }
 
@@ -217,7 +401,7 @@ public final class Launch {
         State.put(activity, State.launch(distribution.id), "exit", Integer.toString(code));
         if (code != 0) return;
         openLauncher(activity, distribution.id);
-        activity.finishAndRemoveTask();
+        activity.finish();
         android.os.Process.killProcess(android.os.Process.myPid());
     }
 
@@ -275,12 +459,31 @@ public final class Launch {
 
     /** The game's PortHooks.migrate, once per process, before the player's choices are read. */
     static synchronized void migrate(Context context, PortHooks hooks) {
+        keepCurrentTask(context);
         if (migrated) return;
-        migrated = true;
+        if (Spec.get(context).allFilesAccess && !Storage.allFiles(context)) return;
         try {
             hooks.migrate(context);
         } catch (RuntimeException e) {
             android.util.Log.w("Launcher", "hooks migrate: " + e, e);
+        }
+        migrated = true;
+    }
+
+    static boolean migrationPending() { return !migrated; }
+
+    /** Earlier builds left separate game tasks in Recents; keep the task being opened. */
+    private static void keepCurrentTask(Context context) {
+        if (!(context instanceof Activity)) return;
+        Activity activity = (Activity) context;
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        for (ActivityManager.AppTask task : manager.getAppTasks()) {
+            try {
+                if (task.getTaskInfo().persistentId != activity.getTaskId()) task.finishAndRemoveTask();
+            } catch (IllegalArgumentException removed) {
+                android.util.Log.w("Launcher", "recent task already removed", removed);
+            }
         }
     }
 
@@ -321,6 +524,8 @@ public final class Launch {
 
     /** The record a start leaves before the game's activity runs (Launch.start). */
     static void recordStart(File dir, String distribution, String build, String renderer) {
+        crashFile(dir, distribution).delete();
+        RendererFailure.file(dir, distribution).delete();
         State.update(dir, State.launch(distribution), values -> {
             values.clear();
             values.setProperty("build", build);
@@ -328,6 +533,27 @@ public final class Launch {
             values.setProperty("time", Long.toString(System.currentTimeMillis()));
             if (renderer != null) values.setProperty("renderer", renderer);
         });
+    }
+
+    private static File crashFile(File dir, String edition) { return new File(dir, "fatal-" + edition + ".bin"); }
+
+    static int fatalSignal(File dir, String edition, long pid, long started) {
+        return crashMarker(dir, edition, pid, started, 0);
+    }
+
+    private static int crashMarker(File dir, String edition, long pid, long started, int offset) {
+        File marker = crashFile(dir, edition);
+        if (pid <= 0 || marker.length() < offset + 5 || marker.lastModified() < started) return 0;
+        try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(marker, "r")) {
+            in.seek(offset);
+            int signal = in.readUnsignedByte();
+            return Integer.reverseBytes(in.readInt()) == pid ? signal : 0;
+        } catch (java.io.IOException e) { return 0; }
+    }
+
+    static boolean reachedFrame(Context context, Spec.Distribution d, Properties launch) {
+        return "1".equals(launch.getProperty("reached")) ||
+            crashMarker(State.folder(context), d.id, State.getLong(launch, "pid", 0), State.getLong(launch, "time", 0), 5) == 1;
     }
 
     /** Records and starts a distribution. */
@@ -383,6 +609,7 @@ public final class Launch {
             if ((info.baseActivity != null && d.activity.equals(info.baseActivity.getClassName()))
                     || (info.topActivity != null && d.activity.equals(info.topActivity.getClassName()))) {
                 task.moveToFront();
+                if (info.persistentId == launcher.getTaskId()) launcher.finish();
                 return;
             }
         }
@@ -390,20 +617,44 @@ public final class Launch {
 
     /** How Android saw the game's last process end (Android 11+), for the launcher's note. */
     static String lastExit(Context context, Spec.Distribution d) {
-        if (Build.VERSION.SDK_INT < 30) return null;
         Properties launch = State.read(context, State.launch(d.id));
+        if (!build(context).equals(launch.getProperty("build"))) return null;
+        /* The game stopped because its renderer failed (Launch.rendererFailed, renderer_failure.h): that cause,
+           told apart from crashes, whether or not it is inside the rules of the launcher's offer. */
+        RendererFailure failure = RendererFailure.last(State.folder(context), d.id, launch, build(context), false, 0);
+        if (failure != null) return failure.summary();
+        String code = launch.getProperty("exit");
+        if (code != null) return "0".equals(code) ? null : "exit " + code;
+        String javaCrash = launch.getProperty("javaCrash");
         long started = State.getLong(launch, "time", 0);
+        long pid = State.getLong(launch, "pid", 0);
+        String gameProcess = launch.getProperty("process", process(context, d));
+        if (Build.VERSION.SDK_INT >= 30 && started > 0 && pid > 0 && gameProcess != null) {
+            String systemExit = systemExit(context, started, (int)pid, gameProcess, javaCrash);
+            if (systemExit != null) return systemExit;
+        }
+        if (javaCrash != null) return javaCrash;
+        int signal = fatalSignal(State.folder(context), d.id, pid, started);
+        return signal == 0 ? null : "native signal " + signal;
+    }
+
+    private static String systemExit(Context context, long started, int pid, String gameProcess, String javaCrash) {
         ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
         try {
-            List<ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(context.getPackageName(), 0, 8);
+            List<ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(context.getPackageName(), pid, 16);
             for (ApplicationExitInfo exit : exits) {
                 if (exit.getTimestamp() < started) break;
-                if (exit.getProcessName() != null && exit.getProcessName().endsWith(":launcher")) continue;
+                if (!gameProcess.equals(exit.getProcessName())) continue;
                 String reason;
                 switch (exit.getReason()) {
-                case ApplicationExitInfo.REASON_CRASH: case ApplicationExitInfo.REASON_CRASH_NATIVE: reason = "crash"; break;
+                case ApplicationExitInfo.REASON_CRASH:
+                    if (javaCrash != null) return javaCrash;
+                    reason = "Java crash"; break;
+                case ApplicationExitInfo.REASON_CRASH_NATIVE: reason = "native crash"; break;
                 case ApplicationExitInfo.REASON_ANR: reason = "ANR"; break;
                 case ApplicationExitInfo.REASON_LOW_MEMORY: reason = "low memory"; break;
+                case ApplicationExitInfo.REASON_EXIT_SELF:
+                    return exit.getStatus() == 0 ? null : "exit " + exit.getStatus();
                 default: continue;
                 }
                 return reason + (exit.getDescription() != null ? ": " + exit.getDescription() : "");

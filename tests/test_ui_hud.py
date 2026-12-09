@@ -169,6 +169,25 @@ static void *VirtualAlloc(void *address,size_t bytes,int flags,int protection) {
 typedef void (*void_fn)(void);
 typedef void (*recomp_func_t)(void);
 typedef struct recomp_ehframe recomp_ehframe_t;
+typedef struct recomp_icache { uint32_t key, fills; recomp_func_t fn; } recomp_icache_t;
+#define RECOMP_ICACHE_FILLS 64u
+static const char *void_data_dir(void) { return "/nonexistent"; }
+typedef struct { const char *dli_fname,*dli_sname; void *dli_fbase; } Dl_info;
+static int dladdr(const void *p,Dl_info *info) { (void)p;(void)info;return 0; }
+#ifdef _WIN32
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define MAP_PRIVATE 0
+#define MAP_ANONYMOUS 0
+#define MAP_NORESERVE 0
+#define MAP_FAILED ((void *)-1)
+static void *mmap(void *address,size_t bytes,int protection,int flags,int fd,int offset) {
+    (void)protection;(void)flags;(void)fd;(void)offset;
+    void *p=VirtualAlloc(address,bytes,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
+    return p?p:MAP_FAILED;
+}
+static int munmap(void *address,size_t bytes) { (void)bytes;return !VirtualFree(address,0,MEM_RELEASE); }
+#endif
 ''' + xmm + '\n' + regs + r'''
 void void_regs_save(void_regs *);
 void void_regs_load(const void_regs *);
@@ -188,7 +207,14 @@ static uint32_t *thunk_calls,thunk_count;
 static void_fn trace_wrap(uint32_t va,void_fn fn) { (void)va;return fn; }
 '''
         (OUT / 'ui_hud_test_platform.h').write_text(platform)
-        (OUT / 'ui_hud_core.inc').write_text('recomp_ehframe_t *g_eh_frames;\nuint32_t g_eh_obj,g_eh_info;\n#define g_st (*(double (*)[8])(g_st_win+g_fp_sp))\n#define g_st_i64 (*(int64_t (*)[8])(g_st_i64_win+g_fp_sp))\n' + definitions + dispatch + resolve)
+        hud = (ROOT / 'android/host/ui_hud.c').read_text()
+        before = hud[hud.index('static void hud_opcode(unsigned final)'):hud.index('static void hud_virtual(void)')]
+        before, count = re.subn(r'    /\* Most script calls.*?    if\(!target&&!crosshair&&!wheel\) \{ hud_original\[final\]\(\);return; \}\n', '', before, flags=re.S)
+        self.assertEqual(count, 1)
+        (OUT / 'ui_hud_baseline.inc').write_text(before.replace('static void hud_opcode(', 'static void baseline_hud_opcode(', 1))
+        (OUT / 'ui_hud_core.inc').write_text('recomp_ehframe_t *g_eh_frames;\nuint32_t g_eh_obj,g_eh_info;\n'
+            'int void_guest_hot_icache=1;\nvoid void_guest_hot_switch_init(void) {}\n'
+            '#define g_st (*(double (*)[8])(g_st_win+g_fp_sp))\n#define g_st_i64 (*(int64_t (*)[8])(g_st_i64_win+g_fp_sp))\n' + definitions + dispatch + resolve)
         path = ROOT / 'tests/host_environment.py'
         spec = importlib.util.spec_from_file_location('hud_test_host_environment', path)
         module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)

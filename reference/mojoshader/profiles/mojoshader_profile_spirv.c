@@ -1564,6 +1564,78 @@ static void spv_emit_func_lit(Context *ctx)
     spv_output_name(ctx, ctx->spirv.id_func_lit, "LIT");
 } // spv_emit_func_lit
 
+#ifdef MOJOSHADER_VK_ALPHA_TEST
+static void spv_emit_alpha_test(Context *ctx)
+{
+    if (ctx->spirv.mode != SPIRV_MODE_VK || !shader_is_pixel(ctx)) return;
+    RegisterList *color = reglist_find(&ctx->used_registers, REG_TYPE_COLOROUT, 0);
+    if (color == NULL || !color->spirv.iddecl) return;
+
+    // Only the entry point owns the final color, including when RET ends
+    // main before one or more SM3 subroutines in the same buffer.
+    size_t words = buffer_size(ctx->mainline) / 4;
+    uint32 *body = (uint32 *) buffer_flatten(ctx->mainline);
+    if (body == NULL) return;
+    int entry = 1;
+    for (size_t i = 0; i < words; i += body[i] >> 16)
+    {
+        if ((body[i] & 0xffff) == SpvOpFunctionEnd || !(body[i] >> 16)) { entry = 0; break; }
+    }
+    // buffer_flatten consumes the buffer, so restore its instructions.
+    if (!buffer_append(ctx->mainline, body, words * sizeof *body))
+    {
+        ctx->out_of_memory = 1;
+        entry = 0;
+    }
+    Free(ctx, body);
+    if (!entry) return;
+
+    uint32 tid_int = spv_get_type(ctx, STI_INT);
+    uint32 tid_float = spv_get_type(ctx, STI_FLOAT);
+    uint32 tid_bool = spv_get_type(ctx, STI_BOOL);
+    uint32 func = spv_bumpid(ctx), ref = spv_bumpid(ctx);
+    push_output(ctx, &ctx->mainline_intro);
+    spv_emit(ctx, 4, SpvOpSpecConstant, tid_int, func, 0);
+    spv_emit(ctx, 4, SpvOpSpecConstant, tid_float, ref, 0);
+    pop_output(ctx);
+    push_output(ctx, &ctx->helpers);
+    spv_emit(ctx, 4, SpvOpDecorate, func, SpvDecorationSpecId, 0);
+    spv_emit(ctx, 4, SpvOpDecorate, ref, SpvDecorationSpecId, 1);
+    pop_output(ctx);
+
+    SpirvResult output = spv_loadreg(ctx, color);
+    uint32 alpha = spv_bumpid(ctx), clamp = spv_bumpid(ctx), mul = spv_bumpid(ctx);
+    uint32 round = spv_bumpid(ctx), quantized = spv_bumpid(ctx), ext = spv_getext(ctx);
+    spv_emit(ctx, 5, SpvOpCompositeExtract, tid_float, alpha, output.id, 3);
+    spv_emit(ctx, 8, SpvOpExtInst, tid_float, clamp, ext, GLSLstd450FClamp, alpha,
+        spv_get_zero(ctx, tid_float), spv_get_one(ctx, tid_float));
+    spv_emit(ctx, 5, SpvOpFMul, tid_float, mul, clamp, spv_getscalarf(ctx, 255.0f));
+    spv_emit(ctx, 5, SpvOpFAdd, tid_float, round, mul, spv_getscalarf(ctx, .5f));
+    spv_emit(ctx, 6, SpvOpExtInst, tid_float, quantized, ext, GLSLstd450Floor, round);
+
+    static const SpvOp ops[] = {
+        SpvOpNop, SpvOpNop, SpvOpFOrdLessThan, SpvOpFOrdEqual, SpvOpFOrdLessThanEqual,
+        SpvOpFOrdGreaterThan, SpvOpFUnordNotEqual, SpvOpFOrdGreaterThanEqual
+    };
+    uint32 pass = spv_bumpid(ctx);
+    spv_emit(ctx, 5, SpvOpINotEqual, tid_bool, pass, func, spv_getscalari(ctx, 1));
+    for (int i = 2; i <= 7; ++i)
+    {
+        uint32 active = spv_bumpid(ctx), compare = spv_bumpid(ctx), chosen = spv_bumpid(ctx);
+        spv_emit(ctx, 5, SpvOpIEqual, tid_bool, active, func, spv_getscalari(ctx, i));
+        spv_emit(ctx, 5, ops[i], tid_bool, compare, quantized, ref);
+        spv_emit(ctx, 6, SpvOpSelect, tid_bool, chosen, active, compare, pass);
+        pass = chosen;
+    }
+    uint32 discard = spv_bumpid(ctx), merge = spv_bumpid(ctx);
+    spv_emit(ctx, 3, SpvOpSelectionMerge, merge, 0);
+    spv_emit(ctx, 4, SpvOpBranchConditional, pass, merge, discard);
+    spv_emit(ctx, 2, SpvOpLabel, discard);
+    spv_emit(ctx, 1, SpvOpKill);
+    spv_emit(ctx, 2, SpvOpLabel, merge);
+}
+#endif
+
 static void spv_emit_func_end(Context *ctx)
 {
     push_output(ctx, &ctx->mainline);
@@ -1585,6 +1657,9 @@ static void spv_emit_func_end(Context *ctx)
 #endif // defined(MOJOSHADER_DEPTH_CLIPPING) || defined(MOJOSHADER_FLIP_RENDERTARGET)
 #endif // SUPPORT_PROFILE_GLSPIRV
 
+#ifdef MOJOSHADER_VK_ALPHA_TEST
+    spv_emit_alpha_test(ctx);
+#endif
     spv_emit(ctx, 1, SpvOpReturn);
     spv_emit(ctx, 1, SpvOpFunctionEnd);
     pop_output(ctx);

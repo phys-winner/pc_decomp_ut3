@@ -4,6 +4,7 @@
 extern int void_machine_is_owned(void) __attribute__((weak));
 extern int void_touch_menu_pending(void) __attribute__((weak));
 extern void void_touch_menu_delivered(void) __attribute__((weak));
+extern void void_android_openal_refused(void) __attribute__((weak));
 extern int void_ui_hud_scale_observe(float scale);
 
 enum { CLASS_OFFSET=0x34, NAME_OFFSET=0x2C, SUPER_OFFSET=0x3C,
@@ -14,6 +15,9 @@ static struct {
     uint32_t active, scroll_target, scroll_steps;
     uint32_t hud_viewport,hud_epoch,hud_store,hud_store_class,hud_settings,hud_settings_class,hud_scale;
     uint32_t list_string_class,list_owner_class;
+    uint32_t mute_gamepad;
+    /* PortOpenALRequest: the script counts refused attempts to switch OpenAL (AAudio / EAX) on. */
+    uint32_t openal_request;
     /* Optional publisher fields which never change the input context. */
     uint32_t weapon_slots,weapon_request,weapon_preview,vehicle_flags,steer,steer_reverse,steer_scale;
 } touch_metadata;
@@ -167,6 +171,8 @@ static int touch_game_read(uint32_t out[4],int deliver_menu)
         touch_metadata.weapon_request=present ? details[1] : 0;
         touch_metadata.weapon_preview=present ? details[2] : 0;
         touch_metadata.vehicle_flags=present ? details[3] : 0;
+        touch_metadata.mute_gamepad=touch_property(viewport_class,"PortMuteGamepad","IntProperty");
+        touch_metadata.openal_request=touch_property(viewport_class,"PortOpenALRequest","IntProperty");
         touch_metadata.steer=present ? details[4] : 0;
         touch_metadata.steer_reverse=present ? details[5] : 0;
         touch_metadata.steer_scale=present ? details[6] : 0;
@@ -184,6 +190,17 @@ static int touch_game_read(uint32_t out[4],int deliver_menu)
         if (void_vm_writable(address,4)) {
             uint32_t request=(uint32_t)void_touch_menu_pending();memcpy(GPTR(address),&request,4);
             void_touch_menu_delivered();
+        }
+    }
+    /* A new count is a new refused attempt in the game's settings: the Android message (GameActivity). */
+    static uint32_t openal_seen_viewport, openal_seen;
+    uint32_t openal_count;
+    if (deliver_menu && touch_metadata.openal_request &&
+        touch_member(viewport,touch_metadata.openal_request,&openal_count)) {
+        if (viewport!=openal_seen_viewport) { openal_seen_viewport=viewport; openal_seen=0; }
+        if (openal_count!=openal_seen) {
+            openal_seen=openal_count;
+            if (openal_count && void_android_openal_refused) void_android_openal_refused();
         }
     }
     values[3]=viewport;
@@ -438,6 +455,13 @@ static int touch_viewport(uint32_t *viewport)
         cls==touch_metadata.engine_class && touch_metadata.viewport &&
         touch_member(engine,touch_metadata.viewport,viewport) &&
         touch_member(*viewport,CLASS_OFFSET,&cls) && cls==touch_metadata.viewport_class;
+}
+
+int void_touch_gamepad_muted(void)
+{
+    uint32_t viewport, muted;
+    return touch_metadata.mute_gamepad && touch_viewport(&viewport) &&
+        touch_member(viewport,touch_metadata.mute_gamepad,&muted) && muted==1;
 }
 
 /* Our typed mailbox is read/written only while the guest machine is owned. */
