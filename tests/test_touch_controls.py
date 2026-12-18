@@ -342,6 +342,7 @@ class Controls extends PreImeBase {
     void hideKeyboard(){imeRequested=false;++hidden;}
     boolean handleBack(){++backCalls;if(imeRequested){hideKeyboard();return true;}if(overlay){overlay=false;++closes;return true;}return false;}
     int pads;boolean gamepadKey(KeyEvent event){if(event.getKeyCode()!=KeyEvent.KEYCODE_BUTTON_A)return false;++pads;return true;}
+    boolean mouse;int mouseKeys;boolean mouseKey(KeyEvent event){if(mouse)++mouseKeys;return mouse;}
 ''' + preime + r'''
 }
 public class ActivityBackCheck extends ActivityBase {
@@ -373,6 +374,8 @@ public class ActivityBackCheck extends ActivityBase {
         assert view.dispatchKeyEvent(new KeyEvent(0,19,700))&&view.dispatchKeyEvent(new KeyEvent(1,19,700))&&view.dispatchKeyEvent(new KeyEvent(0,61,701));
         assert view.nativeEdges.equals(java.util.Arrays.asList(0x26,-0x26,9));
         view.nativeEdges.clear();assert view.dispatchKeyEvent(new KeyEvent(0,96,702))&&view.controls.pads==1&&view.nativeEdges.isEmpty();
+        // The right button of a captured mouse also arrives as Back: it fires and must not open the menu.
+        view.controls.mouse=true;assert view.deliver(0,4,750)&&view.deliver(1,4,750)&&view.controls.mouseKeys==2&&view.nativeEdges.isEmpty();view.controls.mouse=false;
         // Before the game started, Back (UP) leads to the launcher once and reaches no game.
         view.started=false;assert view.dispatchKeyEvent(new KeyEvent(0,4,800))&&view.launcher==0;
         assert view.dispatchKeyEvent(new KeyEvent(1,4,800))&&view.launcher==1&&view.nativeEdges.isEmpty();

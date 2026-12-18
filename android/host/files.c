@@ -77,12 +77,14 @@ typedef struct dir_listing {
     char *path;
     int count;
     listed_entry *entries;
+    int64_t checked_ms;         /* data listings: the last look at the directory itself */
+    struct timespec mtime;      /* and its time then; tv_nsec -1 asks for a new scan */
 } dir_listing;
 
 #define LISTING_BUCKETS 2048u
 static dir_listing *listings[LISTING_BUCKETS];
 static pthread_mutex_t listing_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t listing_hits, listing_loads;
+static uint64_t listing_hits, listing_loads, listing_checks;
 /* Exact-path stat misses remain valid only while these listings do. */
 static uint32_t listing_generation;
 /* Per-lookup evidence: errors and target-stat failures never prove absence. */
@@ -119,6 +121,22 @@ static int cacheable(const char *dir)
     return under(dir, game_root) || under(dir, overlay_root);
 }
 
+/* Profile folders are looked up thousands of times while the engine merges its
+ * INI files, and on shared storage every lookup is a FUSE round trip; a missing
+ * name even costs a directory read. Their names are therefore listed as well,
+ * for a moment: this file's own changes drop a listing at once, and changes
+ * from outside (launcher, file manager) show in the directory's time. File
+ * sizes and times are never taken from here: those stay live. */
+#define DATA_LISTING_MS 250
+static int data_listed(const char *dir) { return !cacheable(dir) && under(dir, data_root); }
+
+static int64_t clock_ms(clockid_t clock)
+{
+    struct timespec now;
+    clock_gettime(clock, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 /* Installation archives are immutable during normal play. A writer opts this
  * process out of read-ahead, including while writable mapped views stay open. */
 static int archive_cache_disabled;
@@ -134,7 +152,8 @@ static void archive_changed(const char *path)
 
 static void listing_free(dir_listing *l)
 {
-    __atomic_add_fetch(&listing_generation, 1, __ATOMIC_RELEASE);
+    /* Stat misses are kept for installation paths only. */
+    if (!l->path || cacheable(l->path)) __atomic_add_fetch(&listing_generation, 1, __ATOMIC_RELEASE);
     for (int i = 0; i < l->count; ++i) free(l->entries[i].name);
     free(l->entries);
     free(l->path);
@@ -147,8 +166,25 @@ static dir_listing *listing_get(const char *dir, int load)
     size_t length = strlen(dir);
     uint64_t key = path_key(dir, length);
     dir_listing **slot = &listings[key % LISTING_BUCKETS];
-    for (dir_listing *l = *slot; l; l = l->next)
-        if (l->key == key && !strcmp(l->path, dir)) { ++listing_hits; return l; }
+    int data = data_listed(dir);
+    for (dir_listing **at = slot; *at; at = &(*at)->next) {
+        dir_listing *l = *at;
+        if (l->key != key || strcmp(l->path, dir)) continue;
+        int64_t now = data ? clock_ms(CLOCK_MONOTONIC) : 0;
+        if (data && now - l->checked_ms >= DATA_LISTING_MS) {
+            if (!load) return NULL;     /* looking again is I/O */
+            struct stat st;
+            ++listing_checks;
+            if (stat(dir, &st) || st.st_mtim.tv_sec != l->mtime.tv_sec || st.st_mtim.tv_nsec != l->mtime.tv_nsec) {
+                *at = l->next;
+                listing_free(l);
+                break;
+            }
+            l->checked_ms = now;
+        }
+        ++listing_hits;
+        return l;
+    }
     if (!load) return NULL;
     DIR *d = opendir(length ? dir : "/");
     if (!d) { stat_miss_uncertain = 1; return NULL; }
@@ -156,6 +192,15 @@ static dir_listing *listing_get(const char *dir, int load)
     if (!l) { closedir(d); stat_miss_uncertain = 1; return NULL; }
     l->path = strdup(dir);
     if (!l->path) { closedir(d); free(l); stat_miss_uncertain = 1; return NULL; }
+    if (data) {
+        /* A change within the same clock tick as the scan would leave the time as it
+         * is, so a directory touched just now is scanned again at the next check. */
+        struct stat st;
+        l->checked_ms = clock_ms(CLOCK_MONOTONIC);
+        l->mtime.tv_nsec = -1;
+        if (!fstat(dirfd(d), &st) && clock_ms(CLOCK_REALTIME) -
+            ((int64_t)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000) > 2000) l->mtime = st.st_mtim;
+    }
     int capacity = 0;
     struct dirent *e;
     while ((errno = 0, e = readdir(d))) {
@@ -191,16 +236,20 @@ static dir_listing *listing_get(const char *dir, int load)
 static listed_entry *listing_find(dir_listing *l, const char *name)
 {
     uint32_t folded = folded_hash(name);
-    for (int i = 0; i < l->count; ++i)
-        if (l->entries[i].folded == folded && !strcasecmp(l->entries[i].name, name)) return &l->entries[i];
-    return NULL;
+    listed_entry *found = NULL;
+    for (int i = 0; i < l->count; ++i) {
+        if (l->entries[i].folded != folded || strcasecmp(l->entries[i].name, name)) continue;
+        if (!strcmp(l->entries[i].name, name)) return &l->entries[i];
+        if (!found) found = &l->entries[i];
+    }
+    return found;
 }
 
 /* A directory's contents changed through this host (created, removed, renamed). */
 static void listing_forget(const char *dir)
 {
     /* A missing parent may have no listing to free. */
-    __atomic_add_fetch(&listing_generation, 1, __ATOMIC_RELEASE);
+    if (!data_listed(dir)) __atomic_add_fetch(&listing_generation, 1, __ATOMIC_RELEASE);
     size_t length = strlen(dir);
     uint64_t key = path_key(dir, length);
     pthread_mutex_lock(&listing_lock);
@@ -236,7 +285,8 @@ static void listing_forget_parent(const char *path, int subtree)
 /* 1 present (actual spelling and kind returned), 0 absent, -1 not answerable. */
 static int listing_lookup(const char *dir, const char *name, char *actual, size_t cap, unsigned char *kind, int load)
 {
-    if (!cacheable(dir)) return -1;
+    int data = data_listed(dir);
+    if (!data && !cacheable(dir)) return -1;
     pthread_mutex_lock(&listing_lock);
     dir_listing *l = listing_get(dir, load);
     int result = -1;
@@ -244,6 +294,8 @@ static int listing_lookup(const char *dir, const char *name, char *actual, size_
         listed_entry *entry = listing_find(l, name);
         result = entry != NULL;
         if (!entry) stat_miss_confirmed = 1;
+        /* The file system may fold letters beyond ASCII; ask it. */
+        for (const char *c = name; data && !entry && *c; ++c) if (*c & 0x80) result = -1;
         if (entry) {
             snprintf(actual, cap, "%s", entry->name);
             if (kind) *kind = entry->kind;
@@ -495,7 +547,7 @@ static char *to_host_ex(const char *windows_path, int flags, int *parent_exists,
     }
     if (!best) return NULL;
     int cache_only = (flags & RESOLVE_CACHED_ONLY) != 0;
-    if (cache_only && !cacheable(best->host)) return NULL;
+    if (cache_only && !cacheable(best->host) && !data_listed(best->host)) return NULL;
     char *host = (char *)malloc(2048);
     const char *rest = norm + best_len;
     /* A regular file of the overlay replaces the installation's for reading. */
@@ -879,7 +931,7 @@ static uint32_t create_file(const char *path, uint32_t access, uint32_t disposit
     snprintf(parent, sizeof parent, "%s", host);
     char *slash = strrchr(parent, '/');
     if (slash) *slash = 0;
-    int listed = slash && cacheable(parent);
+    int listed = slash && (cacheable(parent) || data_listed(parent));
     if (listed && (!parent_ok || (!leaf && !(oflags & O_CREAT)))) {
         *error = parent_ok ? ERROR_FILE_NOT_FOUND_ : ERROR_PATH_NOT_FOUND_;
         VLOG("[void] CreateFile(%s -> %s) failed: not listed", path, host);
@@ -926,7 +978,7 @@ static uint32_t create_file(const char *path, uint32_t access, uint32_t disposit
         *error = ERROR_ACCESS_DENIED_;
         return WIN_INVALID_HANDLE;
     }
-    if (write || created) listing_forget(parent);
+    if (created || (write && !data_listed(parent))) listing_forget(parent);
     uint32_t h = file_handle(fd, host, 0);
     file_t *f = file_get(h);
     f->granted_access = access;
@@ -1552,10 +1604,12 @@ WINAPI_EXPORT(K32, MoveFileW, 2)
 
 static uint32_t create_directory(const char *path)
 {
-    char *host = path ? to_host(path, NULL, NULL) : NULL;
+    int leaf = 0;
+    char *host = path ? to_host_ex(path, 0, NULL, &leaf, NULL) : NULL;
     uint32_t ok = 0;
     if (host) {
-        if (game_zip && zip_lookup(path, NULL)) {
+        /* The engine asks for every folder of a path before it writes a file. */
+        if (leaf || (game_zip && zip_lookup(path, NULL))) {
             void_set_last_error(ERROR_ALREADY_EXISTS_);
             free(host);
             return 0;
@@ -1572,6 +1626,9 @@ static uint32_t create_directory(const char *path)
     free(host);
     return ok;
 }
+
+/* For a shell folder; the listings must learn of it. */
+void void_directory_ensure(const char *path) { create_directory(path); }
 
 WINAPI_EXPORT(K32, CreateDirectoryW, 2) { char *p = void_wstr_utf8(ARG(0)); uint32_t r = create_directory(p); free(p); return r; }
 WINAPI_EXPORT(K32, CreateDirectoryA, 2) { char *p = void_astr_utf8(ARG(0)); uint32_t r = create_directory(p); free(p); return r; }

@@ -7,6 +7,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import x87_locals
 import x87_slots as x
 
 RET = '    RECOMP_FLAGS_OUT(); esp += 4; { RECOMP_REGS_OUT(); return; } /* 0x10000040: ret */'
@@ -107,6 +108,46 @@ class X87SlotsTest(unittest.TestCase):
         self.assertTrue(text.startswith('#include "physxcore/functions.h"'))
         self.assertIn(kept, text)
         self.assertIn(integer, text)
+
+    # The generator's current forms: a comment between two statements, the register tag, the shadow's sign,
+    # the conversion that checks the tag.
+    FORMS = (
+        '    fp_push(((double)(int32_t)MEM32(esp + 0x8))); /* 0x10000000: fild dword ptr [esp + 8] */',
+        '    { g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] = _st[0] / (double)(int32_t)MEM32(esp + 0x8); /* 0x10000004: fidiv dword ptr [esp + 8] */ }',
+        '    { double _v = _st[0]; int64_t _s = g_st_i64[0]; fp_push(_v); g_st_i64[0] = _s; } /* 0x10000008: fld st(0) */',
+        '    { lift32_shadow_sign(&g_st_i64[0], 0); _st[0] = -_st[0]; } /* 0x1000000A: fchs */',
+        '    { _st[1] = _st[0]; g_st_i64[1] = g_st_i64[0]; fp_occupy(1); fp_pop(); } /* 0x1000000C: fstp st(1) */',
+        '    { uint64_t _q = lift32_fist_status(_st[0], g_st_i64[0], 32, _fpu_cw, 0); lift32_write(ADDR(esp + 0x4), _q, 4); (void)fp_pop(); } /* 0x1000000E: fistp dword ptr [esp + 4] */',
+    )
+    GLOBAL = r'(?<!\w)_st\[|g_st_i64|fp_push|fp_pop|fp_occupy|lift32_fist_status'
+
+    def test_slots_rewrite_every_statement_of_a_line(self):
+        text = x.transform(body(*self.FORMS, RET), 'sub_10000000')
+        self.assertNotRegex(text, self.GLOBAL)
+        self.assertIn('s0 = s0 / (double)(int32_t)MEM32(esp + 0x8);', text)
+        self.assertIn('s1 = -s1;', text)
+        self.assertIn('{ s0 = s1; }', text)
+        self.assertIn('lift32_fist_local(s0, 0, 32, _fpu_cw, 0)', text)
+
+    def test_locals_rewrite_every_statement_of_a_line(self):
+        source = '\n'.join(('    RECOMP_REGS_LOCALS', '    RECOMP_ENTER(0x10000000u);', *self.FORMS, RET)).encode()
+        info = {'c': 0, 'p': 0,
+                'depth': {'10000000': 0, '10000004': 1, '10000008': 1, '1000000A': 2, '1000000C': 2,
+                          '1000000E': 1, '10000040': 0},
+                'delta': {'10000000': 1, '10000008': 1, '1000000C': -1, '1000000E': -1}}
+        text = x87_locals.transform_function('sub_10000000', source, info).decode()
+        self.assertNotRegex(text, self.GLOBAL)
+        self.assertIn('_x87i0 = 0; /* invalidate FILD shadow */ _x87s0 = _x87s0 / (double)(int32_t)MEM32(esp + 0x8);', text)
+        self.assertIn('{ _x87s0 = _x87s1; _x87i0 = _x87i1; lift32_clear_c1(); _x87s1; }', text)
+        self.assertIn('lift32_fist_local(_x87s0, _x87i0, 32, _fpu_cw, 0)', text)
+
+    def test_a_conditional_push_keeps_the_window(self):
+        line = ('    { double _a = _st[0]; if (lift32_trig_reduced(_a)) _fpu_cmp = 0x10400; else { g_st_i64[0] = 0; '
+                '_st[0] = tan(_a); fp_push(1.0); _fpu_cmp = 1; } } /* 0x10000002: fptan */')
+        with self.assertRaises(x.X87Error):
+            x.transform(body('    fp_push(1.0); /* 0x10000000: fld1 */', line, RET), 'sub_10000000')
+        with self.assertRaises(x87_locals.Unsupported):
+            x87_locals.transform_function('sub_10000000', line.encode(), {'c': 0, 'p': 0})
 
 
 if __name__ == '__main__':

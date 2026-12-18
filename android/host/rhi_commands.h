@@ -132,6 +132,8 @@ typedef struct {
 } RhiPostfxPlan;
 enum { RHI_POSTFX_SCENE, RHI_POSTFX_PASSES, RHI_POSTFX_COMPARE,
     RHI_POSTFX_MISMATCH, RHI_POSTFX_EXPECTED, RHI_POSTFX_COUNTERS };
+/* Kernel numbers of the plan: 0 EASU, 1 RCAS, 2 FXAA, 3 the original scene draw, 4 SGSR1. */
+#define RHI_POSTFX_SHADERS 5
 int rhi_postfx_draw_record(struct d3d_device *, const RhiUPRecord *, uint32_t, unsigned);
 unsigned rhi_postfx_choices(void);
 void rhi_postfx_present(uint32_t), rhi_postfx_reset(uint32_t);

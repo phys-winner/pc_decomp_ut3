@@ -5,9 +5,11 @@
 #include <setjmp.h>
 #define RECOMP_RETADDR 0xDEAD0000u
 int void_machine_is_owned(void);
+uint32_t void_call_guest(uint32_t va,int nargs,const uint32_t *args,int stdcall_pops);
+uint32_t void_call_guest_this(uint32_t va,uint32_t this_ptr,int nargs,const uint32_t *args);
 #include "../android/host/ui_camera.c"
 
-enum { TEST_SIZE=0x01000000, STACK=0x20008, MATRIX=STACK+0x188, CALLER=STACK+0x1E0, PLAYER=0x567800 };
+enum { TEST_SIZE=0x02000000, STACK=0x20008, MATRIX=STACK+0x188, CALLER=STACK+0x1E0, PLAYER=0x567800 };
 static int owned=1,calls,reads,expected_entered,view_calls,direct,scope_case;
 
 static uint32_t denied,readonly;
@@ -86,13 +88,51 @@ void __real_sub_00C85710(void)
     if(scope_case==3) { void_ui_camera_frame_begin();return; }
     void_regs_load(&entry.regs);__wrap_sub_00486270();
 }
-void __real_sub_006BD790(void)
+enum { COMPONENT=0x40000, OWNER=0x41000, CONTROLLER=0x42000, VTABLE=0x43000, RESULT=0x44000, LOCATION=0x45000 };
+static float socket_position[3];
+static int view_point_calls;
+void __real_sub_006B4F80(void)
 {
     float fov;
-    memcpy(&fov, GPTR(g_ecx + 0xB4), sizeof fov);
+    memcpy(&fov, GPTR(g_ecx + 0x238), sizeof fov);
     assert(fabsf(fov - expected_weapon_fov) < 0.00001f && errno == E2BIG);
     g_ecx = 0;
     errno = EINVAL;
+}
+void __real_sub_00E7FDB0(void)
+{
+    assert(g_ecx == COMPONENT && errno == E2BIG);
+    memcpy(GPTR(LOCATION), socket_position, sizeof socket_position);
+    put(g_esp + 4, LOCATION); put(MEM32(g_esp + 8), 1);   /* as the original leaves its argument slots */
+    g_eax = 0x777; g_ecx = RESULT; g_esp += 12; errno = EINVAL;
+    save(&original_output);
+}
+enum { EFFECT = 0x46000, MESH = 0x47000, LIST = 0x48000, ATTACHED = 0x49000 };
+static float effect_matrix[16], expected_effect_scale;
+void __real_sub_00E5F9B0(void)
+{
+    float scale[3];
+    assert(g_ecx == EFFECT && errno == E2BIG);
+    memcpy(scale, GPTR(EFFECT + 0x19C), sizeof scale);
+    assert(scale[0] == expected_effect_scale && scale[1] == 2 && scale[2] == 3);   /* never the scaled one */
+    memcpy(GPTR(EFFECT + 0x70), effect_matrix, sizeof effect_matrix);
+    putf(EFFECT + 0x60, 6);
+    g_eax = 0x777; g_ecx = RESULT; g_esp += 4; errno = EINVAL;
+    save(&original_output);
+}
+uint32_t void_call_guest(uint32_t va, int nargs, const uint32_t *args, int stdcall_pops)
+{
+    assert(va == 0x64A0B0 && nargs == 1 && !stdcall_pops && args[0] == OWNER);
+    g_edx = 0x9999; put(0x1DAC46C, 5);
+    return g_eax = CONTROLLER;
+}
+uint32_t void_call_guest_this(uint32_t va, uint32_t this_ptr, int nargs, const uint32_t *args)
+{
+    assert(va == 0x621890 && this_ptr == CONTROLLER && nargs == 2 && g_esp <= args[0]);
+    putf(args[0], 100); putf(args[0] + 4, 200); putf(args[0] + 8, 300);
+    put(args[1], 0); put(args[1] + 4, 16384 + 65536); put(args[1] + 8, 123);   /* looks along +Y */
+    ++view_point_calls;
+    return 0;
 }
 static void invoke(int entered)
 {
@@ -123,20 +163,86 @@ int main(void)
     fixture(0.785398185f, 2340, 1080, 10);
     expected_half = (float)hor_plus_half_angle(initial_args[0], 2340, 1080);
     invoke(1);
-    enum { PROXY = 0x40000, VIEW = 0x50000 };
-    put(STACK + 4, VIEW);
-    putf(VIEW + 0x2C, 2340); putf(VIEW + 0x30, 1080);
-    put(VIEW + 0x90, MEM32(MATRIX));
-    put(VIEW + 0xA4, MEM32(MATRIX + 0x14));
-    putf(VIEW + 0xBC, 1);
+    assert(fabs(camera_widening - 1.625) < 1e-6);
     for (unsigned i = 0; i < 3; ++i) {
-        float fov = i == 1 ? 0 : 55;
-        putf(PROXY + 0xB4, fov);
-        if (i == 2) putf(VIEW + 0x90, 0.75f); /* A view without the port's projection. */
-        expected_weapon_fov = i ? fov : (float)(atan(tan(fov * (3.141592653589793 / 360)) * 1.625) * (360 / 3.141592653589793));
-        g_esp = STACK; g_ecx = PROXY; errno = E2BIG;
-        __wrap_sub_006BD790();
-        assert(g_ecx == 0 && errno == EINVAL && !memcmp(GPTR(PROXY + 0xB4), &fov, sizeof fov));
+        double widening = camera_widening;
+        float fov = i == 1 ? 0 : 55;               /* 0: no FOV correction in the original either */
+        if (i == 2) camera_widening = 1;           /* a 4:3 view */
+        putf(COMPONENT + 0x238, fov);
+        expected_weapon_fov = i ? fov : (float)(atan(tan(fov * (3.141592653589793 / 360)) / 1.625) * (360 / 3.141592653589793));
+        g_esp = STACK; g_ecx = COMPONENT; errno = E2BIG;
+        __wrap_sub_006B4F80();
+        assert(g_ecx == 0 && errno == EINVAL && !memcmp(GPTR(COMPONENT + 0x238), &fov, sizeof fov));
+        camera_widening = widening;
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        double widening = camera_widening;
+        put(COMPONENT, VTABLE); put(VTABLE + 0x1C4, i == 1 ? 0x12345 : 0x6BD9B0);   /* another mesh class */
+        putf(COMPONENT + 0x3D0, i == 2 ? 0 : 55);                                    /* a mesh of the scene */
+        if (i == 3) camera_widening = 1;
+        put(COMPONENT + 0x4C, OWNER + 0x100); put(OWNER + 0x100 + 0x60, OWNER); put(OWNER + 0x60, 0);
+        socket_position[0] = 110; socket_position[1] = 240; socket_position[2] = 292;
+        put(STACK + 8, RESULT); g_esp = STACK; g_ecx = COMPONENT; errno = E2BIG; view_point_calls = 0;
+        uint32_t property = MEM32(0x1DAC46C);
+        __wrap_sub_00E7FDB0();
+        snapshot actual; save(&actual);
+        assert(errno == EINVAL && !memcmp(&actual, &original_output, sizeof actual) && MEM32(0x1DAC46C) == property);
+        float moved[3]; memcpy(moved, GPTR(LOCATION), sizeof moved);
+        float by = i ? 1 : 1.625f;
+        assert(view_point_calls == !i && fabsf(moved[0] - (100 + 10 * by)) < 0.001f &&
+               fabsf(moved[1] - 240) < 0.001f && fabsf(moved[2] - (300 - 8 * by)) < 0.001f);
+        camera_widening = widening;
+    }
+    /* Plain effects on a first-person weapon. The fixture's view is 90 degrees wide. */
+    for (unsigned i = 0; i < 9; ++i) {
+        static const float authored[16] = { 0,2,0,0, 3,0,0,0, 0,0,1,0, 110,240,292,1 };
+        double widening = camera_widening;
+        memcpy(effect_matrix, authored, sizeof authored);
+        put(EFFECT, i == 1 ? 0x17C8E38 : 0x17C15C0);                  /* UTParticleSystemComponent */
+        put(EFFECT + 0x4C, i == 2 ? 0 : OWNER + 0x100); put(OWNER + 0x100 + 0x60, OWNER); put(OWNER + 0x60, 0);
+        put(OWNER + 0x100 + 0x3C, LIST); put(OWNER + 0x100 + 0x40, i == 3 ? 1 : 2);
+        put(LIST, EFFECT); put(LIST + 4, MESH); put(MESH, VTABLE);
+        put(VTABLE + 0x1C4, i == 4 ? 0x12345 : 0x6BD9B0);
+        putf(MESH + 0x3D0, i == 5 ? 0 : 65);
+        put(MESH + 0x25C, ATTACHED); put(MESH + 0x260, i == 6 ? 1 : 2);
+        put(ATTACHED, RESULT); put(ATTACHED + 0x30, EFFECT);
+        if (i == 7) camera_widening = 1;
+        owned = i != 8;
+        expected_effect_scale = 1;
+        putf(EFFECT + 0x19C, 1); putf(EFFECT + 0x1A0, 2); putf(EFFECT + 0x1A4, 3);
+        uint32_t property = MEM32(0x1DAC46C);
+        for (unsigned pass = 0; pass < 4; ++pass) {                        /* updates must not accumulate */
+            if (pass == 3) { /* SetScale3D */
+                putf(EFFECT + 0x19C, expected_effect_scale = 5); putf(EFFECT + 0x1A0, 2); putf(EFFECT + 0x1A4, 3);
+            }
+            g_esp = STACK; g_ecx = EFFECT; errno = E2BIG; view_point_calls = 0;
+            __wrap_sub_00E5F9B0();
+            snapshot actual; save(&actual);
+            assert(errno == EINVAL && !memcmp(&actual, &original_output, sizeof actual) && MEM32(0x1DAC46C) == property);
+            float moved[16], scale[3], determinant;
+            memcpy(moved, GPTR(EFFECT + 0x70), sizeof moved);
+            memcpy(scale, GPTR(EFFECT + 0x19C), sizeof scale);
+            memcpy(&determinant, GPTR(EFFECT + 0x60), sizeof determinant);
+            assert(view_point_calls == !i);
+            if (i) {
+                assert(!memcmp(moved, authored, sizeof moved) && determinant == 6 && scale[0] == expected_effect_scale);
+                continue;
+            }
+            float by = 1.625f;
+            float expected[16] = { 0,2,0,0, 3*by,0,0,0, 0,0,by,0, 100 + 10*by, 240, 300 - 8*by, 1 };
+            for (unsigned k = 0; k < 16; ++k) assert(fabsf(moved[k] - expected[k]) < 0.001f);
+            assert(fabsf(determinant - 6*by*by) < 0.001f);
+            assert(fabsf(scale[0] - expected_effect_scale * by) < 0.0001f && fabsf(scale[1] - 2*by) < 0.0001f && fabsf(scale[2] - 3*by) < 0.0001f);
+            if (pass == 3) { /* the weapon is put away: the scale is the script's again */
+                put(MESH + 0x260, 1); g_esp = STACK; g_ecx = EFFECT; errno = E2BIG;
+                __wrap_sub_00E5F9B0();
+                assert(!memcmp(GPTR(EFFECT + 0x70), authored, sizeof authored));
+                memcpy(scale, GPTR(EFFECT + 0x19C), sizeof scale);
+                assert(scale[0] == 5 && scale[1] == 2 && scale[2] == 3);
+            }
+            if (pass == 3) break;
+        }
+        camera_widening = widening; owned = 1;
     }
     for(unsigned n=0;n<18;++n) {
         fixture(0.785398185f,2400,1080,10);

@@ -69,6 +69,21 @@ static int touch_class(uint32_t cls, const char *expected)
     return 0;
 }
 
+/* Whether a live object's class is or descends from the named one (d3dx9.c counts materials). */
+int void_object_is_a(uint32_t object, const char *class_name)
+{
+    static struct { uint32_t cls; const char *name; int answer; } known[256];
+    uint32_t cls;
+    if (!touch_member(object, CLASS_OFFSET, &cls) || !cls) return 0;
+    unsigned at = ((cls >> 4) ^ (uint32_t)(uintptr_t)class_name) & 255u;
+    if (known[at].cls != cls || known[at].name != class_name) {
+        known[at].answer = touch_class(cls, class_name);
+        known[at].cls = cls;
+        known[at].name = class_name;
+    }
+    return known[at].answer;
+}
+
 static uint32_t touch_field(uint32_t cls, const char *name, const char *type)
 {
     unsigned budget=2048;

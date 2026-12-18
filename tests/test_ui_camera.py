@@ -2,7 +2,10 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
+import struct
 import subprocess
 import unittest
 
@@ -46,6 +49,31 @@ int main(void) {
             self.assertEqual(result.returncode,0,output[-1].decode(errors='replace'))
         (OUT / 'adpf.log').write_bytes(b''.join(output))
         print(output[-1].decode().strip())
+
+    def test_original_virtual_tables(self):
+        """The virtual functions ui_camera.c recognises classes by are where the original UT3.exe has them."""
+        game = os.environ.get('UT3_ORIGINAL_ROOT') or json.loads((ROOT / 'config/inputs.json').read_text())['source_root']
+        path = Path(game) / 'Binaries/UT3.exe'
+        if not path.is_file():
+            self.skipTest('UT3.exe not found: set UT3_ORIGINAL_ROOT')
+        image = path.read_bytes()
+        pe = struct.unpack_from('<I', image, 0x3C)[0]
+        base = struct.unpack_from('<I', image, pe + 52)[0]
+        table = pe + 24 + struct.unpack_from('<H', image, pe + 20)[0]
+        sections = [struct.unpack_from('<4I', image, table + i * 40 + 8)
+                    for i in range(struct.unpack_from('<H', image, pe + 6)[0])]
+
+        def read(address):
+            rva = address - base
+            return next(struct.unpack_from('<I', image, rva - start + raw)[0]
+                        for _, start, size, raw in sections if start <= rva < start + size)
+
+        source = (ROOT / 'android/host/ui_camera.c').read_text(encoding='utf-8')
+        constant = lambda name: int(re.search(rf'\b{name} = (0x[0-9A-Fa-f]+)', source)[1], 16)
+        weapon_mesh, weapon_effect, set_transformed_to_world = 0x17C8C20, 0x17C8E38, 0x1B8
+        self.assertEqual(read(weapon_mesh + constant('MESH_PROXY_SLOT')), constant('MESH_PROXY'))
+        self.assertEqual(read(constant('PLAIN_EFFECT_VTABLE') + set_transformed_to_world), 0xE5F9B0)
+        self.assertEqual(read(weapon_effect + set_transformed_to_world), 0x6B4F80)
 
     def test_production_wrapper(self):
         OUT.mkdir(parents=True, exist_ok=True)

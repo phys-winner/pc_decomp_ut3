@@ -51,6 +51,7 @@ def run_tree(before=False, mutation=None):
             fixture = fixture.replace("RhiBuffer *c = rhi_buffer_compare_candidate(ref); d3d_buffer *b = c->backend;", "d3d_buffer *b = void_com_host(ref - 4);")
         fixture = fixture.replace('int main(void)', 'int base_main(void)')
         declarations = r"""
+void void_wait_stats_tick(uint32_t frame) { (void)frame; }
 static unsigned native_creates, native_locks, native_unlocks, submitted_draws;
 static uintptr_t watched_lo, watched_hi;
 static void check_cpu_read(const void *src, size_t size) {

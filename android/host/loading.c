@@ -44,11 +44,12 @@ static void_fn precache_original;
 static unsigned precache_wait_us;
 static void movie_service(int loading);
 
+void void_loading_service(void);
 static void precache_cooperative(void)
 {
     static _Thread_local unsigned pending;
     precache_original();
-    movie_service(1);
+    void_loading_service();
     if (g_eax & 0xffu) { pending = 0; return; }
     if (pending < 8) { ++pending; return; }
     if (!precache_wait_us) return;
@@ -243,6 +244,8 @@ static void movie_tick_hook(void)
     if (&rhi_ui_movie_tick_route && rhi_ui_movie_tick_route) rhi_ui_movie_tick_route(0);
 }
 
+extern void void_network_keep_alive(void) __attribute__((weak));
+
 /* Game thread, machine owned, between guest calls: everything a caller may
  * keep in registers or LastError survives. */
 static void movie_service(int loading)
@@ -282,6 +285,13 @@ static void movie_service(int loading)
     g_eax = eax; g_ecx = ecx; g_edx = edx;
     void_set_last_error(error);
     movie_service_busy = 0;
+}
+
+/* While the game's thread waits for shaders inside a blocking load (d3dx9.c). */
+void void_loading_service(void)
+{
+    if (void_network_keep_alive) void_network_keep_alive();
+    movie_service(1);
 }
 
 /* The input pump (input.c), from the game's message loop. */

@@ -27,9 +27,15 @@ from pathlib import Path
 LABEL = re.compile(r'^(L_[0-9A-F]{8}):')
 GOTO = re.compile(r'goto (L_[0-9A-F]{8});')
 CASE = re.compile(r'^\s*case 0x[0-9A-F]+u: goto (L_[0-9A-F]{8});\s*$')
-FSTP_ST = re.compile(r'\{ _st\[(\d)\] = _st\[0\]; g_st_i64\[\1\] = g_st_i64\[0\]; fp_pop\(\); \}')
+FSTP_ST = re.compile(r'\{ _st\[(\d)\] = _st\[0\]; g_st_i64\[\1\] = g_st_i64\[0\]; (?:fp_occupy\(\1\); )?fp_pop\(\); \}')
+# The integer shadow only matters to fild qword, whose functions keep the window: here it is always 0.
+SHADOW_WRITE = re.compile(r'(?:g_st_i64\[\d\] = [^;\n]*;|lift32_shadow_sign\(&g_st_i64\[\d\], [01]\);) ?(?:/\* invalidate FILD shadow \*/ ?)?')
+SHADOW_READ = re.compile(r'g_st_i64\[\d\]')
+# Helpers that read the global window, its depth or its tags.
+GLOBAL_STATE = re.compile(r'\b(?:void_fpu_remainder|void_fpu_state|lift32_(?:env|fninit|fscale))\b'
+                          r'|lift32_trig_reduced[^\n]*fp_push\(')
 CALL = re.compile(r'\bRECOMP_I?(?:CALL|TAIL)\w*\s*\(|\bsub_[0-9A-F]{8}\s*\(|\bvoid_call\w*\s*\(')
-X87 = re.compile(r'\b_st\[|fp_push|fp_pop|fp_xch|g_st_i64')
+X87 = re.compile(r'\b_st\[|fp_push|fp_pop|fp_xch|fp_occupy|g_st_i64')
 COMMENT = re.compile(r'/\*.*?\*/')
 CALL_COMMENT = re.compile(r'/\* 0x[0-9A-F]{8}: call ')
 
@@ -131,6 +137,13 @@ def rewrite_line(line, depth):
 
 
 def transform(function_text, new_name):
+    if GLOBAL_STATE.search(function_text):
+        raise X87Error('a helper works on the global window')
+    if 'fp_push_i64' in function_text:
+        raise X87Error('fild qword needs the exact integer shadow')
+    function_text = '\n'.join(line if FSTP_ST.search(line) else SHADOW_READ.sub('0', SHADOW_WRITE.sub('', line))
+                              for line in function_text.split('\n'))
+    function_text = function_text.replace('lift32_fist_status(', 'lift32_fist_local(')
     lines = function_text.split('\n')
     header = lines[0]
     if not re.match(r'void sub_[0-9A-F]{8}\(void\) \{', header):

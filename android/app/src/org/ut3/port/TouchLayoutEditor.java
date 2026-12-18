@@ -17,9 +17,9 @@ import android.widget.TextView;
 final class TouchLayoutEditor extends LinearLayout {
     private final GameControls controls;
     private final Spinner selection;
-    private final SeekBar size;
+    private final SeekBar size,opacity;
     private final CheckBox visible;
-    private final TextView caption;
+    private final TextView caption,opacityLabel;
     private final int[] ids={TouchLayout.FIRE,TouchLayout.FIRE2,TouchLayout.ALT,TouchLayout.JUMP,TouchLayout.DUCK,
         TouchLayout.USE,TouchLayout.WEAPON,TouchLayout.BOARD,TouchLayout.MORE,TouchLayout.PAUSE,TouchLayout.SCORES,TouchLayout.STICK};
     private boolean updating;
@@ -55,6 +55,16 @@ final class TouchLayoutEditor extends LinearLayout {
         size.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar,int value,boolean user) {
                 if(user&&!updating){controls.editSize(value+44);refresh();}
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) { }
+        });
+        opacityLabel=new TextView(context);opacityLabel.setTextColor(0xFFFFFFFF);opacityLabel.setTextSize(12);addView(opacityLabel);
+        opacity=new SeekBar(context);opacity.setMax(100);addView(opacity,new LayoutParams(-1,dp(40)));
+        opacity.setContentDescription(russian?"Непрозрачность элемента":"Control opacity");
+        opacity.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar,int value,boolean user) {
+                if(user&&!updating){controls.editOpacity(value);refresh();}
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { }
             @Override public void onStopTrackingTouch(SeekBar bar) { }
@@ -104,6 +114,9 @@ final class TouchLayoutEditor extends LinearLayout {
         for(int i=0;i<ids.length;i++)if(ids[i]==controls.editSelection())selection.setSelection(i);
         int diameter=Math.round(controls.editSize());size.setProgress(Math.max(0,diameter-44));
         visible.setChecked(!controls.editHidden());
+        opacity.setProgress(controls.editOpacity());
+        opacityLabel.setText((russian?"Непрозрачность (100% — как у всех, при 0% кнопка работает): ":
+            "Opacity (100% follows the common setting, 0% still responds): ")+controls.editOpacity()+"%");
         caption.setText((russian?"Кнопки — перетаскивать, размер — двумя пальцами. Панель — за заголовок. Размер: ":
             "Drag controls; pinch to resize. Drag this heading to move tools. Size: ")+diameter+" dp");
         updating=false;

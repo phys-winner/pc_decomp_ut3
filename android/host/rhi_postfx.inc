@@ -160,6 +160,19 @@ static void rhi_postfx_trace_probe(const d3d_device *d,const RhiUPRecord *up,uns
         tex->width,tex->height,s->viewport[0],s->viewport[1],s->viewport[2],s->viewport[3],
         s->ss[0][11],s->rs[194],choices);
 }
+static void rhi_postfx_trace_extent(const d3d_device *d,unsigned choices,const float lo[2],const float hi[2],
+    const float pmin[2],const float pmax[2])
+{
+    if(!rhi_trace_enabled || !choices)return;
+    const d3d_surface *bb=d->backbuffer;const d3d_texture *tex=d->st.textures[0];
+    float v[8]={lo[0],lo[1],hi[0],hi[1],pmin[0],pmin[1],pmax[0],pmax[1]};
+    static float seen[32][8];static unsigned used;
+    for(unsigned i=0;i<used;++i)if(!memcmp(seen[i],v,sizeof v))return;
+    if(used==sizeof seen/sizeof seen[0])return;
+    memcpy(seen[used++],v,sizeof v);
+    void_log("[postfx-probe] scene quad %.9g,%.9g..%.9g,%.9g uv %.9g,%.9g..%.9g,%.9g rt=%ux%u tex=%ux%u",
+        v[4],v[5],v[6],v[7],v[0],v[1],v[2],v[3],bb->width,bb->height,tex->width,tex->height);
+}
 static int rhi_postfx_plan_checked(const d3d_device *d, const RhiUPRecord *up,
     uint32_t bytes, unsigned choices, RhiPostfxPlan *plan, int require_rectangle)
 {
@@ -170,7 +183,7 @@ static int rhi_postfx_plan_checked(const d3d_device *d, const RhiUPRecord *up,
     const d3d_decl *decl=s->decl;
     const uint8_t *vertices; const void *indices;
     rhi_postfx_trace_probe(d,up,choices);
-    if(!choices || choices>3)return 0;
+    if(!choices || choices>7 || (choices&5)==5)return 0; /* one upscaler at most */
     if(!bb || !bb->width || !bb->height || d->rt[1] || d->rt[2] || d->rt[3] || d->rt[0]!=bb)
         return rhi_postfx_rejected(d,up,choices,"attachment_format");
     if(!rhi_postfx_scene_shader(s->ps))return rhi_postfx_rejected(d,up,choices,"ctab");
@@ -211,13 +224,20 @@ static int rhi_postfx_plan_checked(const d3d_device *d, const RhiUPRecord *up,
             pmin[j]=fminf(pmin[j],p[j]);pmax[j]=fmaxf(pmax[j],p[j]);
         }
     }
+    rhi_postfx_trace_extent(d,choices,lo,hi,pmin,pmax);
     float x=pmax[0]-pmin[0],y=pmax[1]-pmin[1];
     if(!((fabsf(x-2)<.02f && fabsf(y-2)<.02f) ||
         (fabsf(x-bb->width)<2 && fabsf(y-bb->height)<2)))
         return rhi_postfx_rejected(d,up,choices,"viewport_extent");
+    /* The game draws trunc(trunc(size*scale)/scale) pixels: at a Screen Percentage
+     * that does not divide the display evenly the quad ends up to one source texel
+     * and one pixel before the right and bottom edges. */
+    float ux=hi[0]-lo[0],uy=hi[1]-lo[1];
+    if(!(ux>0) || !(uy>0))return rhi_postfx_rejected(d,up,choices,"viewport_extent");
+    float short_x=2.f*(1.f/ux+1.f)/bb->width,short_y=2.f*(1.f/uy+1.f)/bb->height;
     if(pmin[0]<-1.f-1.f/bb->width-.00001f || pmin[0]>-1.f ||
-        pmax[0]<1.f-1.f/bb->width || pmax[0]>1.f ||
-        pmin[1]<-1.f || pmin[1]>-1.f+1.f/bb->height ||
+        pmax[0]<1.f-1.f/bb->width-short_x || pmax[0]>1.f ||
+        pmin[1]<-1.f || pmin[1]>-1.f+1.f/bb->height+short_y ||
         pmax[1]<1.f || pmax[1]>1.f+1.f/bb->height+.00001f)
         return rhi_postfx_rejected(d,up,choices,"geometry");
     double iw=roundf((hi[0]-lo[0])*tex->width),ih=roundf((hi[1]-lo[1])*tex->height);
@@ -225,9 +245,10 @@ static int rhi_postfx_plan_checked(const d3d_device *d, const RhiUPRecord *up,
         iw<1 || ih<1 || lo[0]<-.01f || lo[1]<-.01f || hi[0]>1.01f || hi[1]>1.01f)
         return rhi_postfx_rejected(d,up,choices,"viewport_extent");
     *plan=(RhiPostfxPlan){bb->width,bb->height,(uint32_t)iw,(uint32_t)ih,choices,1,{3},s->ss[0][11],s->rs[194],(d3d_texture *)tex,(d3d_surface *)bb};
-    if (!(choices&1)) {plan->input_w=plan->width;plan->input_h=plan->height;}
+    if (!(choices&5)) {plan->input_w=plan->width;plan->input_h=plan->height;}
     if (choices&2) plan->pass[plan->count++]=2;
     if (choices&1) {plan->pass[plan->count++]=0;plan->pass[plan->count++]=1;}
+    if (choices&4) plan->pass[plan->count++]=4;
     /* Scissor remains in absolute capture coordinates when the viewport shrinks.
      * Require coverage of both the capture and the final full-frame output. */
     if(s->rs[174] && (s->scissor[0] || s->scissor[1] ||
@@ -261,7 +282,7 @@ static RhiPostfxPass rhi_postfx_descriptor(const RhiPostfxPlan *p,unsigned n)
 {
     unsigned shader=p->pass[n];int small=shader==2 || shader==3;
     return (RhiPostfxPass){shader,shader==3?3:shader==1?2:shader==2?0:(p->choices&2?1:0),
-        shader==3?0:shader==1?3:shader==2?(p->choices&1?1:3):2,
+        shader==3?0:shader==1 || shader==4?3:shader==2?(p->choices&5?1:3):2,
         small?p->input_w:p->width,small?p->input_h:p->height,
         shader==1?p->width:p->input_w,shader==1?p->height:p->input_h};
 }
@@ -368,24 +389,51 @@ static int rhi_postfx_pass(d3d_device *d,d3d_texture *source,d3d_surface *target
     if(shader==1)constants[0]=.5f;
     d->rt[0]=target;d->st.textures[0]=source;d->st.decl=&decl;d->st.vs=NULL;d->st.ps=rhi_postfx_shader(shader);d->st.fvf=0x104;
     d->st.viewport[2]=w;d->st.viewport[3]=h;
+    /* SGSR1 starts from the bilinear sample; the other kernels read texel centers. */
+    d->st.ss[0][5]=d->st.ss[0][6]=shader==4?2:1;
     rhi_constants_write(d->constants,3,0,5,constants,RHI_CONSTANT_MIRROR);
     rhi_postfx_invalidate(d);
     return rhi_postfx_emit(d,&record.up,sizeof record);
+}
+/* A quad that ends before the edges would leave stale texels in the capture, which
+ * is as small as the scene: return a copy that reaches the edges (the caller frees
+ * it), or NULL when the original already does. The plan has proven the rectangle. */
+static int rhi_postfx_full_quad(const d3d_device *d,const RhiUPRecord *up,uint32_t bytes,RhiUPRecord **full)
+{
+    const d3d_decl *decl=d->st.decl;const uint8_t *vertices;const void *indices;uint32_t pos=0;
+    *full=NULL;
+    if(!rhi_up_decode(up,bytes,&vertices,&indices))return 0;
+    for(int i=0;i<decl->count;++i){const d3d_vertex_element *e=&decl->elements[i];
+        if(!e->stream && e->type==3 && !e->usage && !e->usage_index)pos=e->offset;}
+    float right=-INFINITY,bottom=INFINITY,p[2];
+    for(uint32_t i=0;i<up->draw.num_vertices;++i){memcpy(p,vertices+(size_t)i*up->stride+pos,8);
+        right=fmaxf(right,p[0]);bottom=fminf(bottom,p[1]);}
+    float edge_x=1.f-1.f/d->backbuffer->width,edge_y=-1.f+1.f/d->backbuffer->height;
+    if(right>=edge_x && bottom<=edge_y)return 1;
+    RhiUPRecord *copy=malloc(bytes);if(!copy)return 0;
+    memcpy(copy,up,bytes);uint8_t *out=(uint8_t *)(copy+1);
+    for(uint32_t i=0;i<up->draw.num_vertices;++i){uint8_t *v=out+(size_t)i*up->stride+pos;memcpy(p,v,8);
+        if(right<edge_x && right-p[0]<1)p[0]=edge_x;
+        if(bottom>edge_y && p[1]-bottom<1)p[1]=edge_y;
+        memcpy(v,p,8);}
+    *full=copy;return 1;
 }
 int rhi_postfx_draw_record(d3d_device *d,const RhiUPRecord *up,uint32_t bytes,unsigned choices)
 {
     RhiPostfxPlan plan;
     if(rhi_fx.frame_done || !rhi_postfx_plan(d,up,bytes,choices,&plan))return 0;
-    for(unsigned i=0;i<3;++i)if(!rhi_postfx_shader(i))return 0;
+    for(unsigned i=1;i<plan.count;++i)if(!rhi_postfx_shader(plan.pass[i]))return 0;
     if(!rhi_postfx_targets(d,&plan))return 0;
     RhiPostfxPass capture=rhi_postfx_descriptor(&plan,0);
     if(capture.shader!=3 || capture.source!=3 || capture.target>=3)return 0;
+    RhiUPRecord *full;if(!rhi_postfx_full_quad(d,up,bytes,&full))return 0;
     RhiPostfxSaved saved;rhi_postfx_save(d,&saved);
     d->ds=NULL;d->rt[0]=&rhi_fx.surface[capture.target].s;
     d->st.viewport[2]=capture.w;d->st.viewport[3]=capture.h;
     d->st.viewport_z[0]=0;d->st.viewport_z[1]=1;
     rhi_postfx_invalidate(d);
-    int ok=rhi_postfx_emit(d,up,bytes); /* original scene, original shaders/sRGB/alpha */
+    int ok=rhi_postfx_emit(d,full?full:up,bytes); /* original scene, original shaders/sRGB/alpha */
+    free(full);
     d->st.rs[7]=d->st.rs[27]=d->st.rs[15]=d->st.rs[52]=d->st.rs[174]=d->st.rs[194]=0;
     d->st.rs[168]=15;d->st.rs[22]=1;
     d->st.ss[0][1]=d->st.ss[0][2]=3;d->st.ss[0][5]=d->st.ss[0][6]=1;d->st.ss[0][11]=0;
@@ -400,6 +448,12 @@ int rhi_postfx_draw_record(d3d_device *d,const RhiUPRecord *up,uint32_t bytes,un
      * state or continue presenting a partially filtered scene. */
     if(!ok)return 0;
     rhi_fx.frame_done=1;
+    static uint32_t logged[3];
+    if(logged[0]!=plan.input_w || logged[1]!=plan.input_h || logged[2]!=choices){
+        logged[0]=plan.input_w;logged[1]=plan.input_h;logged[2]=choices;
+        void_log("[postfx] %s%s%s: scene %ux%u, output %ux%u",choices&2?"FXAA":"",(choices&2) && (choices&5)?" + ":"",
+            choices&4?"SGSR 1":choices&1?"FSR 1":"",plan.input_w,plan.input_h,plan.width,plan.height);
+    }
     rhi_postfx_event(RHI_POSTFX_SCENE,1);rhi_postfx_event(RHI_POSTFX_PASSES,plan.count);
     return 1;
 }
@@ -415,7 +469,7 @@ static uint64_t rhi_postfx_geometry_hash(uint32_t primitive,uint32_t primitives,
 /* Mode 2 runs only the original. Candidate decoding owns its geometry and
  * compares each actually issued legacy pass, dimensions, order and decision. */
 static struct {RhiPostfxPlan plan;RhiPostfxSaved saved;d3d_device *device;
-    void *textures[3],*surfaces[3],*shaders[3];uint64_t geometry;unsigned observed;int active,expected,difference,mismatch,resources;} rhi_fx_qa;
+    void *textures[3],*surfaces[3],*shaders[RHI_POSTFX_SHADERS];uint64_t geometry;unsigned observed;int active,expected,difference,mismatch,resources;} rhi_fx_qa;
 /* An independent area deficit can justify only the known partial/degenerate
  * legacy bbox false positive. A failed native proof alone is never evidence. */
 static int rhi_postfx_partial(const d3d_device *d,const RhiUPRecord *up,uint32_t bytes,unsigned choices)
@@ -475,8 +529,11 @@ void rhi_postfx_legacy_resources(const uint32_t *textures,const uint32_t *surfac
     if(!rhi_fx_qa.active)return;
     rhi_fx_qa.resources=1;
     for(unsigned i=0;i<3;++i){rhi_fx_qa.textures[i]=void_com_host(textures[i]);
-        rhi_fx_qa.surfaces[i]=void_com_host(surfaces[i]);rhi_fx_qa.shaders[i]=void_com_host(shaders[i]);
-        if(!rhi_fx_qa.textures[i] || !rhi_fx_qa.surfaces[i] || !rhi_fx_qa.shaders[i])rhi_fx_qa.mismatch=1;}
+        rhi_fx_qa.surfaces[i]=void_com_host(surfaces[i]);
+        if(!rhi_fx_qa.textures[i] || !rhi_fx_qa.surfaces[i])rhi_fx_qa.mismatch=1;}
+    for(unsigned i=0;i<RHI_POSTFX_SHADERS;++i){
+        if(i==3)continue;
+        rhi_fx_qa.shaders[i]=void_com_host(shaders[i]);if(!rhi_fx_qa.shaders[i])rhi_fx_qa.mismatch=1;}
 }
 /* Observe queue-owned UP bytes and the state actually captured for that draw,
  * before publication. No requested-pass callback or second execution. */

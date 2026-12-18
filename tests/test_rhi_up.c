@@ -246,6 +246,9 @@ static uint32_t g_ebx, g_esi, g_edi, g_ebp, g_edx;
 #define FK_CMP 1
 #define FK_ADD 2
 #define FK_TEST 3
+#define FK_EFLAGS 4
+#define ADDR(a) ((uintptr_t)guest_word((uint32_t)(a)))
+/* INSTRUCTION_MATH */
 #define CMP_B(a,b) ((a)<(b))
 #define CMP_AE(a,b) ((a)>=(b))
 #define CMP_EQ(a,b) ((a)==(b))

@@ -130,6 +130,9 @@ AGENTS.md
 !/reference/fsr1/
 !/reference/fsr1/ffx_fsr1.h
 !/reference/fsr1/FSR1-MIT.txt
+!/reference/sgsr1/
+!/reference/sgsr1/sgsr1_shader_mobile_edge_direction.frag
+!/reference/sgsr1/SGSR1-BSD-3-Clause.txt
 
 # Local cross-port audit and session handoff notes.
 /android/launcher/docs/PORT_AUDIT.md

@@ -2,7 +2,8 @@
 
 DXVK 2.4.1's HudFpsItem and HudFrameTimeItem (src/dxvk/hud/dxvk_hud_item.cpp) and encodeSrgb
 (src/dxvk/hud/shaders/hud_frag_common.glsl) are transcribed below in float32 arithmetic; FpsCounter (plain
-Java, javac --release 8) must give the same frame rate text, bar heights and colours and min/max text. The
+Java, javac --release 8) must give the same frame rate text, bar colours and min/max text; the bar heights are
+the frame rate as a part of the display's rate (FpsOverlay.graphScale). The
 system lines' parsing and text (SystemInfo's /proc and sysfs files, PowerManager, BatteryManager values)
 are checked on fixed inputs. No device."""
 import math
@@ -65,7 +66,7 @@ public class FpsCounterCheck {
             String[] p = a.split(":");
             switch (p[0]) {
             case "rate": out.append(FpsCounter.frameRate(Long.parseLong(p[1]), Long.parseLong(p[2]))); break;
-            case "height": out.append(FpsCounter.height(Float.parseFloat(p[1]))); break;
+            case "height": out.append(FpsCounter.fpsHeight(Integer.parseInt(p[1]), Integer.parseInt(p[2]))); break;
             case "color": out.append(Integer.toHexString(FpsCounter.color(Float.parseFloat(p[1])))); break;
             case "ms": out.append(FpsCounter.milliseconds(FpsCounter.tenths(Integer.parseInt(p[1])))); break;
             case "scale": out.append(FpsCounter.hudScale(Float.parseFloat(p[1]))); break;
@@ -96,16 +97,20 @@ def srgb(unorm):
     return round(min(max(encoded, 0.0), 1.0) * 255.0)
 
 
-def dxvk_point(us):
-    """HudFrameTimeItem::render for one data point: (height, (r, g, b) as encoded for an sRGB swapchain)."""
-    target, min_us, max_us = f32(16666.6), f32(5000.0), f32(100000.0)
+def dxvk_color(us):
+    """HudFrameTimeItem::render for one data point: its (r, g, b) as encoded for an sRGB swapchain."""
+    target = f32(16666.6)
     us = f32(us)
     r = min(max(f32(-1.0 + us / target), 0.0), 1.0)
     g = min(max(f32(3.0 - us / target), 0.0), 1.0)
     length = f32(math.sqrt(r * r + g * g))
     red, green = int(f32(255.0 * f32(r / length))), int(f32(255.0 * f32(g / length)))
-    h = math.log2(max(f32((us - min_us) / target + 1.0), 1.0)) / math.log2(f32((max_us - min_us) / target))
-    return min(max(h, 1.0 / 40.0), 1.0), (srgb(red), srgb(green), 0)
+    return srgb(red), srgb(green), 0
+
+
+def graph_height(us, refresh):
+    """The graph shows frame rates, not DXVK's logarithmic frame times: the part of the display's rate."""
+    return min(f32(f32(f32(1e6) / us) / refresh), 1.0) if us > 0 else 0.0
 
 
 class FpsCounterTest(unittest.TestCase):
@@ -131,22 +136,26 @@ class FpsCounterTest(unittest.TestCase):
         self.assertEqual(got, [dxvk_rate(f, e) for f, e in cases])
         self.assertEqual(self.run_check("rate:0:0", "rate:5:0"), ["0.0", "0.0"])
 
-    def test_graph_points_match_dxvk(self):
+    def test_graph_heights_and_dxvk_colors(self):
         times = [0, 1000, 5000, 8333, 11111, 16666, 16667, 20000, 25000, 33333, 40000, 50000, 66666, 80000, 100000, 250000, 10_000_000]
-        heights = self.run_check(*(f"height:{us}" for us in times))
+        for refresh in (60, 90, 120):
+            heights = self.run_check(*(f"height:{us}:{refresh}" for us in times))
+            for us, height in zip(times, heights, strict=True):
+                self.assertAlmostEqual(float(height), graph_height(us, refresh), places=6, msg=(us, refresh))
+        # Full at the display's rate and above, half at half of it, empty without a frame.
+        self.assertEqual(self.run_check("height:8333:120", "height:5000:120", "height:0:120", "height:16666:60"),
+                         ["1.0", "1.0", "0.0", "1.0"])
+        self.assertAlmostEqual(float(self.run_check("height:33333:60")[0]), 0.5, places=4)
         colors = self.run_check(*(f"color:{us}" for us in times))
-        for us, height, color in zip(times, heights, colors):
-            want_height, (r, g, b) = dxvk_point(us)
-            self.assertAlmostEqual(float(height), want_height, places=5, msg=us)
+        for us, color in zip(times, colors, strict=True):
+            r, g, b = dxvk_color(us)
             got = int(color, 16)
             self.assertEqual(got >> 24 & 0xFF, 0xFF, us)
             for shift, want in ((16, r), (8, g), (0, b)):
                 self.assertLessEqual(abs((got >> shift & 0xFF) - want), 1, (us, hex(got), (r, g, b)))
-        # The known corners: green up to the 60 FPS frame, red from 15 FPS, the floor of 1/40, full above 100 ms.
+        # The known corners: green up to the 60 FPS frame, red from 15 FPS.
         self.assertEqual(colors[5], "ff00ff00")
         self.assertEqual(colors[12], "ffff0000")
-        self.assertEqual(float(heights[0]), 1 / 40)
-        self.assertEqual(float(heights[-1]), 1.0)
 
     def test_min_max_text_and_srgb(self):
         self.assertEqual(self.run_check("ms:0", "ms:16666", "ms:8333", "ms:123456"), ["0.0", "16.6", "8.3", "123.4"])

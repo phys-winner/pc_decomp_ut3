@@ -23,6 +23,11 @@ static __attribute__((cold, noinline)) int render_mode_load(void)
     if (file) fclose(file);
     render_mode = void_native_mode(mode == '0' ? 0 : mode == '2' ? 2 : 1);
     void_log("[native-render] matrix and sphere culling: mode %d", render_mode);
+    /* The engine has merged its INI files by now: what that cost in directory reads. */
+    uint64_t hits, scans;
+    void_files_stats(&hits, &scans);
+    void_log("[files] directory listings at engine start: %llu answered from memory, %llu read",
+             (unsigned long long)hits, (unsigned long long)scans);
     return render_mode;
 }
 

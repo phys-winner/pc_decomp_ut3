@@ -1,6 +1,7 @@
 """Execute the port datastore self-check in the original UT3 UnrealScript VM."""
 
 import json
+import os
 import re
 from pathlib import Path
 import shutil
@@ -17,7 +18,7 @@ def original_route_contract():
     folder = ROOT / "research/native-settings-source"
     originals = ("UTUIFrontEnd_Settings", "UTUITabPage_MidGameSettings")
     if any(not (folder / (name + ".uc")).is_file() for name in originals):
-        original = Path(json.loads((ROOT / "config/inputs.json").read_text())["source_root"])
+        original = Path(os.environ.get("UT3_ORIGINAL_ROOT") or json.loads((ROOT / "config/inputs.json").read_text())["source_root"])
         subprocess.run([sys.executable, str(ROOT / "tools/extract_scripttext.py"), str(folder),
                         str(original / "UTGame/CookedPC/UTGame.u"), *originals], check=True)
     parent = re.sub(r"\s+", "", (folder / "UTUIFrontEnd_Settings.uc").read_text(encoding="utf-8"))

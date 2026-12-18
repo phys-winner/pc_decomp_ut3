@@ -1,4 +1,5 @@
 """The PE images made at load time from the original Steam files equal generated/input; no adb, no APK."""
+import os
 import importlib.util
 import json
 from pathlib import Path
@@ -41,7 +42,7 @@ class PeImagesTest(unittest.TestCase):
                         [str(linker), '/nologo', str(obj), '/OUT:' + str(binary)]):
             result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        game = json.loads((ROOT / 'config/inputs.json').read_text())['source_root']
+        game = os.environ.get('UT3_ORIGINAL_ROOT') or json.loads((ROOT / 'config/inputs.json').read_text())['source_root']
         result = subprocess.run([str(binary), game, str(ROOT / 'generated/input'), str(OUT / 'modules.txt')],
                                 capture_output=True, text=True, timeout=300)
         print(result.stdout)

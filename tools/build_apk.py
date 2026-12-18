@@ -151,10 +151,9 @@ def main():
     if config.is_file():
         signing = json.loads(config.read_text())["signer"]
         signer_dir = Path(signing["dir"])
-        signer = signer_dir / signing["apksigner"]
         certificate = signer_dir / signing["cert"]
         key = signer_dir / signing["key"]
-        for required in (signer, certificate, key):
+        for required in (certificate, key):
             if not required.is_file():
                 parser.error(f"Configured portable signing input is missing: {required}")
         certificate_sha = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate.read_text())).hexdigest()
@@ -168,9 +167,10 @@ def main():
             run(java / "keytool.exe", "-genkeypair", "-keystore", keystore, "-storepass", "android", "-keypass", "android",
                 "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
                 "-dname", "CN=Android Debug,O=Android,C=US")
-        signer = tools / "lib/apksigner.jar"
         sign = ["--ks", keystore, "--ks-pass", "pass:android", "--key-pass", "pass:android"]
         certificate_sha = None
+    # Always the SDK signer: older ones do not know --alignment-preserved.
+    signer = tools / "lib/apksigner.jar"
     script = ROOT / "build/uscript/AndroidPort.u"
     sources = sorted((ROOT / "android/uscript/AndroidPort/Classes").glob("*.uc"))
     script_receipt = json.loads(script.with_suffix(".json").read_text()) if script.with_suffix(".json").is_file() else {}
@@ -199,6 +199,8 @@ def main():
                              ("GPL-3.0.txt", ROOT / "reference/homm5/LICENSE"),
                              ("pcrecomp-license.txt", ROOT / "reference/pcrecomp/LICENSE"),
                              ("mojoshader-license.txt", ROOT / "reference/mojoshader/LICENSE.txt"),
+                             ("fsr1-license.txt", ROOT / "reference/fsr1/FSR1-MIT.txt"),
+                             ("sgsr1-license.txt", ROOT / "reference/sgsr1/SGSR1-BSD-3-Clause.txt"),
                              ("x87-attribution.md", ROOT / "reference/homm5/x87-attribution/README.md")):
             if source.is_file():
                 shutil.copy2(source, assets / name)
@@ -259,7 +261,8 @@ def main():
         # The mapped shader index contains 64-bit values.
         alignment = "8" if shader_archives else "4"
         run(tools / "zipalign.exe", "-f", "-P", "16", alignment, unsigned, stage / "aligned.apk")
-        run(java / "java.exe", "-jar", signer, "sign", *sign, "--out", out, stage / "aligned.apk")
+        # Without this apksigner moves stored entries back to 4-byte alignment.
+        run(java / "java.exe", "-jar", signer, "sign", *sign, "--alignment-preserved", "true", "--out", out, stage / "aligned.apk")
         run(java / "java.exe", "-jar", signer, "verify", "--verbose", out)
         run(tools / "zipalign.exe", "-c", "-P", "16", "4", out)
         with zipfile.ZipFile(out) as apk, out.open("rb") as raw:

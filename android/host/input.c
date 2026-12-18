@@ -1130,6 +1130,7 @@ static void touch_weapon_deliver(void)
 static uint32_t movie_skip_requests;
 uint32_t void_input_movie_skips(void) { return __atomic_load_n(&movie_skip_requests, __ATOMIC_ACQUIRE); }
 extern int void_loading_movie_playing(void) __attribute__((weak));
+extern uint64_t void_shader_progress(void) __attribute__((weak));
 
 /* The motor speeds of the latest XInputSetState for controller 0 (original
  * XnaForceFeedbackManager rumble update 00A12890 / stop 00A12670). The
@@ -1166,6 +1167,11 @@ JNIEXPORT jboolean JNICALL Java_org_ut3_port_GameActivity_nativeMoviePlaying(JNI
 {
     (void)env; (void)cls;
     return void_loading_movie_playing && void_loading_movie_playing() ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jlong JNICALL Java_org_ut3_port_GameActivity_nativeShaderProgress(JNIEnv *env, jclass cls)
+{
+    (void)env; (void)cls;
+    return void_shader_progress ? (jlong)void_shader_progress() : 0;
 }
 /* The upper word is the gamepad-only mute flag. The low words are the two motor speeds. */
 JNIEXPORT jlong JNICALL Java_org_ut3_port_GameActivity_nativeRumble(JNIEnv *env, jclass cls)

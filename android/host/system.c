@@ -343,13 +343,14 @@ static const char *folder_path(uint32_t csidl)
     }
 }
 
+void void_directory_ensure(const char *path);      /* files.c */
+
 WINAPI_EXPORT(SH, SHGetFolderPathW, 5)
 {
     const char *path = folder_path(ARG(1));
     VLOG("[void] SHGetFolderPathW(%X) = %s", ARG(1), path ? path : "(unsupported)");
     if (!path) return E_INVALIDARG_;
-    char *host = void_path_to_host(path);
-    if (host) { mkdir(host, 0775); free(host); }
+    void_directory_ensure(path);
     void_utf8_to_gw(path, ARG(4), 260);
     return S_OK_;
 }
@@ -358,8 +359,7 @@ WINAPI_EXPORT(SH, SHGetFolderPathA, 5)
 {
     const char *path = folder_path(ARG(1));
     if (!path) return E_INVALIDARG_;
-    char *host = void_path_to_host(path);
-    if (host) { mkdir(host, 0775); free(host); }
+    void_directory_ensure(path);
     void_utf8_to_ga(path, ARG(4), 260);
     return S_OK_;
 }

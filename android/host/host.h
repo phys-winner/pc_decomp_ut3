@@ -36,6 +36,8 @@ void void_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 _Noreturn void void_fatal(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void void_dump_state(const char *why);
 void void_lift_trap(uint32_t address, const char *instruction);
+/* 3DNow support probe: raise guest #UD (STATUS_ILLEGAL_INSTRUCTION) into the SEH chain. */
+void ut3_3dnow_probe_ud(uint32_t pc);
 extern int void_verbose;
 #define VLOG(...) do { if (void_verbose) void_log(__VA_ARGS__); } while (0)
 
@@ -106,7 +108,8 @@ typedef struct void_regs {
     double st[8];
     int64_t st_i64[8];
     int fp_top, fpu_cmp;
-    uint16_t fpu_cw;
+    uint16_t fpu_cw, fpu_sw, fpu_tw;
+    unsigned fpu_top_bias;
     uint64_t fp_round_mask, fp_store_mask;   /* of fpu_cw (fp_cw_masks) */
     uint64_t mm[8];
     xmm_t xmm[8];

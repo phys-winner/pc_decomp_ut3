@@ -103,7 +103,7 @@ public class PacingCheck {
                             ROOT / "android/app/src/org/ut3/port/GameSettings.java",
                             ROOT / "android/app/src/org/ut3/port/GameFiles.java", test], check=True)
             result = subprocess.run([java / "java.exe", "-ea", "-cp", folder, "org.ut3.port.PacingCheck", folder,
-                                     Path(json.loads((ROOT / "config/inputs.json").read_text())["source_root"])], check=True, capture_output=True)
+                                     Path(os.environ.get("UT3_ORIGINAL_ROOT") or json.loads((ROOT / "config/inputs.json").read_text())["source_root"])], check=True, capture_output=True)
             out = ROOT / "build/dxvk-frame-pacer"
             out.mkdir(parents=True, exist_ok=True)
             (out / "java-settings.log").write_bytes(result.stdout + result.stderr)
@@ -363,7 +363,7 @@ public class SettingsCheck {
         GameSettings.prepareNativeUi(validIni,game.toFile(),folder.toFile(),script,options);
         assert GameSettings.read(validIni).equals(uiEngine):"Native UI engine config must be idempotent";
         assert GameSettings.read(new File(validIni.getParentFile(),"UTGame.ini")).equals(uiGame):"Native options config must be idempotent";
-        assert entries(uiGame,"AndroidPort.AndroidPortDataStore","Choices").size()==4;
+        assert entries(uiGame,"AndroidPort.AndroidPortDataStore","Choices").size()==5;
         assert uiGame.contains("<AndroidPort:executionMode>") && uiGame.contains("Optimal (ARM64)") && uiGame.contains("Exact (x86)");
         assert uiGame.contains("<AndroidPortValues:deviceVibration>") && uiGame.contains("Device vibration");
         assert entries(uiGame,"ControllerVibration UTUIDataProvider_MenuOption","DataStoreMarkup").equals(
@@ -378,15 +378,57 @@ public class SettingsCheck {
         String russianOptions=new String(Files.readAllBytes(project.resolve("android/uscript/AndroidPort/AndroidPortOptions-RUS.ini")),StandardCharsets.UTF_8);
         GameSettings.prepareNativeUi(validIni,game.toFile(),folder.toFile(),script,russianOptions);
         String russianGame=GameSettings.read(new File(validIni.getParentFile(),"UTGame.ini"));
-        assert entries(russianGame,"AndroidPort.AndroidPortDataStore","Choices").size()==4;
+        assert entries(russianGame,"AndroidPort.AndroidPortDataStore","Choices").size()==5;
         assert russianGame.contains("<AndroidPort:executionMode>") && russianGame.contains("Оптимальный (ARM64)") && russianGame.contains("Точный (x86)");
         assert russianGame.contains("Размер полосы оружия") && russianGame.contains("Вибрация устройства");
         assert entries(russianGame,"AndroidPort.AndroidPortDataStore","LayoutCaption").equals(Collections.singletonList("РЕДАКТОР УПРАВЛЕНИЯ"));
         GameSettings.prepareNativeUi(validIni,game.toFile(),folder.toFile(),script,options);
         String englishGame=GameSettings.read(new File(validIni.getParentFile(),"UTGame.ini"));
         assert !englishGame.contains("Размер полосы оружия") && !englishGame.contains("Вибрация устройства")
-            && entries(englishGame,"AndroidPort.AndroidPortDataStore","Choices").size()==4;
+            && entries(englishGame,"AndroidPort.AndroidPortDataStore","Choices").size()==5;
         assert entries(englishGame,"AndroidPort.AndroidPortDataStore","LayoutCaption").equals(Collections.singletonList("CONTROL LAYOUT"));
+        // Sign-in data of the closed service: cleared once, the local profile's name and everything else kept.
+        assert entries(englishGame,"AndroidPort.AndroidPortOnline","SignInService").equals(Arrays.asList("ut3.sk")) && !GameSettings.signInCleared;
+        String unmarked=englishGame.replace("SignInService=ut3.sk\r\n","");
+        String loginSection="[UTGame.UTUIFrontEnd_LoginScreen]\r\n";
+        assert unmarked.contains(loginSection) && !unmarked.equals(englishGame);
+        String oldSignIn=unmarked.replace(loginSection,loginSection+"bAutoLogin=True\r\nPlayerNames=Made Up\r\nPlayerNames=Other\r\n")+"[UTUIFrontEnd_LoginScreen]\r\nLastPassword=001002003\r\n"+
+            "[Keep.Me]\r\nPlayerNames=Untouched\r\nbAutoLogin=True\r\n";
+        GameSettings.write(runtimeOptions,oldSignIn);
+        byte[] engineBefore=Files.readAllBytes(validIni.toPath());
+        GameSettings.prepareNativeUi(validIni,game.toFile(),folder.toFile(),script,options);
+        String clearedGame=GameSettings.read(runtimeOptions);
+        assert GameSettings.signInCleared;
+        for(String field:new String[]{"bAutoLogin","PlayerNames"})assert entries(clearedGame,"UTGame.UTUIFrontEnd_LoginScreen",field).isEmpty():field;
+        assert entries(clearedGame,"UTUIFrontEnd_LoginScreen","LastPassword").isEmpty() && !clearedGame.contains("001002003");
+        assert entries(clearedGame,"UTGame.UTUIFrontEnd_LoginScreen","bSavePassword").equals(Arrays.asList("True"));
+        assert entries(clearedGame,"AndroidPort.AndroidPortOnline","OfflineProfileName").equals(Arrays.asList("Made Up"));
+        assert entries(clearedGame,"Keep.Me","PlayerNames").equals(Arrays.asList("Untouched")) && entries(clearedGame,"Keep.Me","bAutoLogin").equals(Arrays.asList("True"));
+        assert Arrays.equals(engineBefore,Files.readAllBytes(validIni.toPath()));
+        List<String> keptBefore=new ArrayList<>(Arrays.asList(oldSignIn.split("\\r?\\n"))),keptAfter=new ArrayList<>(Arrays.asList(clearedGame.split("\\r?\\n")));
+        keptBefore.removeAll(Arrays.asList("bAutoLogin=True","PlayerNames=Made Up","PlayerNames=Other","LastPassword=001002003"));
+        keptAfter.removeAll(Arrays.asList("bAutoLogin=True","SignInService=ut3.sk","OfflineProfileName=Made Up"));
+        Collections.sort(keptBefore);Collections.sort(keptAfter);
+        keptBefore.removeIf(line->line.equals("[AndroidPort.AndroidPortOnline]"));keptAfter.removeIf(line->line.equals("[AndroidPort.AndroidPortOnline]"));
+        assert keptBefore.equals(keptAfter):"Only the sign-in fields may change";
+        // A sign-in made on the new service survives later starts and updates.
+        String newSignIn=clearedGame.replace(loginSection,loginSection+"bAutoLogin=True\r\nPlayerNames=NewAccount\r\n").replace("[UTUIFrontEnd_LoginScreen]\r\n","[UTUIFrontEnd_LoginScreen]\r\nLastPassword=004005006\r\n");
+        assert !newSignIn.equals(clearedGame);GameSettings.write(runtimeOptions,newSignIn);
+        for(int start=0;start<2;start++) {
+            GameSettings.prepareNativeUi(validIni,game.toFile(),folder.toFile(),script,options);
+            String kept=GameSettings.read(runtimeOptions);
+            assert !GameSettings.signInCleared && entries(kept,"UTGame.UTUIFrontEnd_LoginScreen","PlayerNames").equals(Arrays.asList("NewAccount"));
+            assert entries(kept,"UTGame.UTUIFrontEnd_LoginScreen","bAutoLogin").equals(Arrays.asList("True"));
+            assert entries(kept,"UTUIFrontEnd_LoginScreen","LastPassword").equals(Arrays.asList("004005006"));
+            assert entries(kept,"AndroidPort.AndroidPortOnline","OfflineProfileName").equals(Arrays.asList("Made Up"));
+        }
+        // A new installation only gets the marker.
+        Files.delete(runtimeOptions.toPath());
+        GameSettings.prepareNativeUi(validIni,game.toFile(),folder.toFile(),script,options);
+        String createdGame=GameSettings.read(runtimeOptions);
+        assert !GameSettings.signInCleared && entries(createdGame,"AndroidPort.AndroidPortOnline","SignInService").equals(Arrays.asList("ut3.sk"))
+            && entries(createdGame,"AndroidPort.AndroidPortOnline","OfflineProfileName").isEmpty();
+        System.out.println("PASS: old sign-in data cleared once, local profile name kept, later sign-in preserved, new installation only marked");
         Path legacyProvider=validIni.toPath().resolveSibling("UTGame.before-widescreen-120.ini");
         Path retiredProvider=validIni.toPath().resolveSibling("UTGame.before-widescreen-120.ini.bak");
         Files.deleteIfExists(retiredProvider);
@@ -412,7 +454,7 @@ public class SettingsCheck {
                             ROOT / "android/app/src/org/ut3/port/GameSettings.java",
                             ROOT / "android/app/src/org/ut3/port/GameFiles.java", test], check=True)
             subprocess.run([java / "java.exe", "-ea", "-cp", folder, "org.ut3.port.SettingsCheck", folder, ROOT,
-                            Path(json.loads((ROOT / "config/inputs.json").read_text())["source_root"])], check=True)
+                            Path(os.environ.get("UT3_ORIGINAL_ROOT") or json.loads((ROOT / "config/inputs.json").read_text())["source_root"])], check=True)
 
 
 if __name__ == "__main__":

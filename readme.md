@@ -14,7 +14,7 @@ Unreal Tournament 3. Unreal Tournament 3 and its content belong to their respect
 
 ## Status and features
 
-Current version: **0.6-dev** (versionCode 10). The versionCode also counts internal test builds.
+Current version: **1.0-release** (versionCode 11). The versionCode also counts internal test builds.
 
 - The original game code runs as statically recompiled native code; the PE images it was recompiled from are
   made at start from the game's own `Binaries` (relocated to the port's bases, size and CRC-32 checked). The
@@ -76,9 +76,17 @@ Current version: **0.6-dev** (versionCode 10). The versionCode also counts inter
   mapped onto it) never blocks look drags with another finger, and dragging from Fire, secondary fire, Jump or
   Crouch turns the camera too, so the thumb that fired or jumped keeps aiming.
 - LAN games between the PC game and the port, both ways.
-- OpenSpy service and authentication compatibility, adapted from `mods/fix_mp/dinput8.dll` to the pinned Steam
-  executable. With automatic online sign-in off, the game starts in the main menu with the offline profile.
-  The main menu's lower-right controls open the original account menu. Online play requires an OpenSpy account.
+- Internet play through the community master server [UT3.sk](https://ut3.sk/en/master-server), which replaces
+  OpenSpy: OpenSpy has shut its servers down, so its sign-in and server list no longer work and reinstalling the
+  game does not bring them back. The host puts UT3.sk's addresses and verification key into the pinned Steam
+  executable in memory. UT3.sk needs an account of its own; OpenSpy accounts are not valid there. Create one
+  in the game: account menu, **Create Profile**. The original game lists Internet servers only after an online
+  sign-in. Checked on a device with a new account: creating it, signing in, the server list, joining a listed
+  server and leaving it, and automatic sign-in after a restart and after installing the same APK again.
+- With automatic online sign-in off, the game starts in the main menu with the offline profile. The main menu's
+  lower-right controls open the original account menu. The offline profile, single player and LAN play need no
+  master server. On the first start after the update the sign-in data saved for OpenSpy (name, password,
+  automatic sign-in) is removed once, so it is not offered to UT3.sk. The local profile, settings and progress stay.
 - Profile writes before sign-in are rejected, so startup defaults cannot overwrite saved settings or campaign
   progress. ZIP installations create physical save directories beneath virtual archive parents as needed.
 - Bink movies with sound (intro, loading, campaign), skippable by tap or gamepad.
@@ -94,8 +102,11 @@ Current version: **0.6-dev** (versionCode 10). The versionCode also counts inter
   in both settings, and with it on DM-HeatRay_PhysX ran about 6% slower on a Helio G90T. Maps made for PhysX
   hardware are CPU-heavy either way: DM-HeatRay_PhysX runs at about 10–11 fps on that phone (2.1 before the
   native fluid kernels, x87 values in C locals and the native pair removal of the second PhysX thread).
-- Android settings include **FSR1 EASU/RCAS** and **FXAA**. Spatial filtering runs on the 3D scene
-  before the HUD, using the original Screen Percentage; both work with GLES and DXVK.
+- Android settings include 3D scene upscaling by **FSR 1** (EASU/RCAS) or **Snapdragon GSR 1** (edge
+  direction, one pass), and **FXAA**. Spatial filtering runs on the 3D scene before the HUD, using the
+  original Screen Percentage, with GLES and Vulkan.
+- During play a connected mouse is captured and aims, fires and changes weapons as on the PC; menus keep
+  Android's pointer.
 - Gyroscope mode **Firing or aiming** follows weapon firing, sniper zoom and guided Redeemer control without
   holding a separate activation key. Existing gyroscope modes retain their saved indices.
 - Native crashes and uncaught Java exceptions are journaled in `userdata/ut3-crash.txt` next to `userdata/ut3.log`.
@@ -108,9 +119,11 @@ Known limitations: a stable 60 FPS at the display's native resolution is not rea
 the port needs Android 8.0 or newer on 64-bit ARM (Turnip and PanVK: Android 11). **OpenAL (AAudio / EAX)**
 needs Android 10: below it the option cannot be switched on (an attempt shows the Android version and the
 requirement) and the game plays through **Generic Software**, OpenAL Soft's software mixer over AAudio
-without EAX/EFX effects. OpenSpy endpoint initialization, protocol boundaries and an
-authenticated Internet match on the Ural BTFA server have been checked. Account creation and every server/mod
-combination have not been verified.
+without EAX/EFX effects. On UT3.sk one account and a short visit to one server have been checked; a complete match
+has not. UT3.sk had no online storage (Sake) or ranked statistics (CompetitionService) when it was checked on
+2026-12-18: both addresses answered "not found". The game therefore logs "Error connecting to Gamespy SAKE Server"
+after sign-in, uses the local profile and has no online player ranking; sign-in, the server list and joining
+worked without it. Every server/mod combination has not been verified.
 
 Tested devices: Google Pixel 10a (Mali-G715, Android 17), Google Pixel 10 (PowerVR, Android 17), and a Snapdragon
 870 phone (Adreno 650, Android 15) for the Turnip renderers. Earlier GLES, texture-cache, menu and touch
@@ -161,8 +174,8 @@ overrides both, and the game's Vulkan loader and crash marker are compiled from 
 SHA-256 in the `dependencies-*.json` files; `tools/build_dxvk.py --rebuild` and `tools/build_native_audio.py
 --rebuild` rebuild DXVK and OpenAL from upstream sources at the pinned revisions.
 
-`tools/build_postfx_shaders.py` regenerates the checked-in Shader Model 3 FSR1/FXAA kernels using
-Windows' D3DCompiler.
+`tools/build_postfx_shaders.py` regenerates the checked-in Shader Model 3 FSR1, FXAA and SGSR1 kernels using
+Windows' D3DCompiler. `tests/test_sgsr1_gpu.py` compares the SGSR1 kernel with Qualcomm's original GLSL on a device.
 
 To bundle the stock shader library, prepare both archives from the local game's SM3 reference cache
 before running `build_apk.py`.
@@ -191,11 +204,18 @@ create successfully with the CPU solver.
 
 Shaders that no shader cache holds, such as the materials of this pack or of any other mod, are compiled on
 the device: `android/host/hlsl_vkd3d.c` answers the game's `D3DXCompileShader` with vkd3d-shader
-(`reference/vkd3d`, built by `tools/build_vkd3d.py`), and the results are kept in `<data>/shadercache` while
-the game also stores them in its own local shader cache. The first load of a map with new materials takes
-longer (on the tested Dimensity tablet about 17 ms per shader, 1100 shaders for DM-HeatRay_PhysX and 5600
-for CTF-Tornado_PhysX); later loads read the caches. `tools/test_vkd3d.py` checks the compiler on a phone
-against bytecode of Microsoft's `d3dx9_35.dll` made from recorded requests (`tools/compile_shader_requests.py`).
+(`reference/vkd3d`, built by `tools/build_vkd3d.py`), and the results are kept in the app's own `ShaderCache` folder while
+the game also stores them in its own local shader cache. Files pushed to `<data>/shadercache` are moved there at
+the next start. The first load of a map with new materials takes longer; a panel over the loading movie shows
+the shaders compiled, the materials done out of those without shaders, and a bar of the expected work. The game asks for one shader at a time, so a pool of threads
+(`android/host/shader_ahead.inc`) compiles ahead what the same vertex factory asked for with the previous
+materials, and an answer is used only when its whole content key equals the game's own request. On the tested
+Adreno 735 device a custom map with 3335 uncached shaders loads in 70 s instead of 127 s, with the same bytecode.
+While such a load blocks the game, `network.c` repeats the last datagram of the connection every 4 seconds, so
+that a server does not drop the player for silence. Checked with an Internet server that gave up after about a
+minute: a 70 s load without the repeats ended on the loading picture, a 72 s load with them entered the match. Later loads read the caches. `tools/test_vkd3d.py` checks the compiler on a phone
+against bytecode of Microsoft's `d3dx9_35.dll` made from recorded requests (`tools/compile_shader_requests.py`). A file `<data>/shader-record` with a number N makes
+the game record every Nth request it compiles to `<data>/shadercache/requests`.
 
 The optional converter, `libtexconv.so`, is built with `tools/build_texconv.py` from the upstream ASTC/ETC2
 submodules in `reference/astcenc` and `reference/etcpak`. Their revisions are pinned by Git; source hashes in
@@ -497,11 +517,16 @@ python -m unittest tests.test_openspy tests.test_native_bundle tests.test_ui_hud
 python -m unittest tests.test_render_thread_cores tests.test_dxvk_scaled_spirv tests.test_dxvk_pipeline_cache_prune
 python -m unittest tests.test_text_dialog tests.test_weapon_gestures tests.test_localized_options tests.test_fsincos
 python -m unittest tests.test_dxvk_query_pools tests.test_fps_counter
+python tests/test_network_keep_alive.py        # the connection during a long load (WSL gcc)
+# Linux: cc -g -fsanitize=thread -pthread tests/test_shader_ahead.c -o /tmp/t && /tmp/t /tmp   # the shader pool
 python tools/check_texture_cache.py --device DEVICE_SERIAL --game /sdcard/UT3/texture-qa
 python android/launcher/tests/run_tests.py     # the launcher base
 python tools/check_shader_archives.py GAME_DIR --apk build/apk/ut3.apk   # shipped shaders cover the game's
 python tools/texture_formats.py GAME_DIR       # texture formats of the cooked packages
 ```
+
+The render tests (`tests/test_rhi_*.py`) compile the host with the Linux gcc or clang, in WSL on Windows, and need
+the GLES and EGL headers (Debian and Ubuntu: `libgles-dev`, `libegl-dev`).
 
 Several other tests in `tests/` run native fixtures on a phone over adb; they read the device from the
 `UT3_TEST_ANDROID` environment variable.

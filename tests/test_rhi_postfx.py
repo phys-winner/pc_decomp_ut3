@@ -17,8 +17,7 @@ def function(text, signature):
     while depth:
         depth+=(text[end]=='{')-(text[end]=='}');end+=1
     return text[start:end]+'\n'
-BEFORE=ROOT/'build/relay-20261202/M18-merge/android/host'
-selected=Path(os.environ.get('POSTFX_HOST', BEFORE if os.environ.get('M18_BEFORE') else ROOT/'android/host'))
+selected=Path(os.environ.get('POSTFX_HOST', ROOT/'android/host'))
 HOST=selected
 legacy=(selected/'postfx.c').read_text()
 source=(ROOT/'tests/test_rhi_postfx.c').read_text()
@@ -33,20 +32,12 @@ for va,pop in [('01597B50','0x10'),('01597CD0','0x20')]:
 if os.environ.get('M18_CASE'):
     source=source[:source.index('int main(void)')]
     native=(selected/'rhi_postfx.inc').read_text()
-    if os.environ.get('M18_BEFORE'):
-        native=native.replace('return rhi_postfx_rectangle(up,vertices,indices,pos,pmin,pmax);',
-            'return force_reject?0:rhi_postfx_rectangle(up,vertices,indices,pos,pmin,pmax);')
-        shim="""void rhi_postfx_legacy_resources(const uint32_t *a,const uint32_t *b,const uint32_t *c){(void)a;(void)b;(void)c;}
-void rhi_postfx_validate_enqueued(struct d3d_device *d){(void)d;}
-void rhi_postfx_observe_enqueue(struct d3d_device *d,uint32_t a,uint32_t b,uint32_t c,uint32_t e,uint32_t f,uint32_t g,int h,const void *i,const void *j)
-{(void)d;(void)a;(void)b;(void)c;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;}
-"""
-    else:
-        native=native.replace('return rhi_postfx_plan_checked(d,up,bytes,choices,plan,1);',
-            'int ok=rhi_postfx_plan_checked(d,up,bytes,choices,plan,1);return force_reject?0:ok;')
-        shim=''
-    native=native.replace('    for(unsigned i=0;i<3;++i)if(!rhi_postfx_shader(i))return 0;',
-        '    if(force_descriptor)plan.pass[1]=0;\n    for(unsigned i=0;i<3;++i)if(!rhi_postfx_shader(i))return 0;')
+    native=native.replace('return rhi_postfx_plan_checked(d,up,bytes,choices,plan,1);',
+        'int ok=rhi_postfx_plan_checked(d,up,bytes,choices,plan,1);return force_reject?0:ok;')
+    shim=''
+    loop='    for(unsigned i=1;i<plan.count;++i)if(!rhi_postfx_shader(plan.pass[i]))return 0;'
+    assert native.count(loop)==1
+    native=native.replace(loop,'    if(force_descriptor)plan.pass[1]=0;\n'+loop)
     source=source.replace('#include "rhi_postfx.inc"','static int force_reject,force_descriptor;\n'+native+shim)
     source=source.replace('case 65:device.st.textures[a[0]]=a[1]==0x400?&scene:&legacy_textures[(a[1]-0x2000)/16];break;',
         'case 65:device.st.textures[a[0]]=fault==10?&scene:a[1]==0x400?&scene:&legacy_textures[(a[1]-0x2000)/16];break;')

@@ -705,11 +705,51 @@ static void free_includes(shader_includes *set)
     set->count = 0;
 }
 
-/* A cache entry, written whole: <data>/shadercache/<key>.bin or .err. */
+#include "shader_names.inc"
+
+/* VOID_SHADER_WAIT: seconds to wait for the PC-side service of development, 0 without it. */
+static int cache_wait_seconds(void)
+{
+    static int seconds = -1;
+    if (seconds < 0) {
+        const char *wait = getenv("VOID_SHADER_WAIT");
+        seconds = wait && atoi(wait) > 0 ? atoi(wait) : 0;
+        if (seconds) names_distrust();     /* the service adds files while the game runs */
+    }
+    return seconds;
+}
+
+/* Developer switch: a number N in <data>/shader-record also records every Nth request the device
+ * compiled itself, as input of tools/test_vkd3d.py. */
+static int record_compiled(void)
+{
+    static int every = -1, count;
+    if (every < 0) {
+        char path[1100];
+        snprintf(path, sizeof path, "%s/shader-record", void_data_dir());
+        FILE *f = fopen(path, "rb");
+        if (!f || fscanf(f, "%d", &every) != 1 || every < 0) every = 0;
+        if (f) fclose(f);
+        if (every) void_log("[d3dx] developer switch: every %d. shader request is recorded", every);
+    }
+    return every && count++ % every == 0;
+}
+
+/* The app's own folder: at every start android_main.c moves what lies in <data>/shadercache there
+ * (answers pushed from a PC, the files of earlier versions), and it is fast. The service of
+ * development pushes to <data>/shadercache, so then both sides use that one. */
+static void cache_folder(char *dir, size_t size)
+{
+    const char *own = cache_wait_seconds() ? NULL : void_cache_dir();
+    if (own) snprintf(dir, size, "%s", own);
+    else snprintf(dir, size, "%s/shadercache", void_data_dir());
+}
+
+/* A cache entry, written whole: <key>.bin or .err. */
 static void cache_store(uint64_t key, const char *suffix, const void *head, size_t head_size, const void *data, size_t size)
 {
     char dir[1100], path[1200], partial[1210];
-    snprintf(dir, sizeof dir, "%s/shadercache", void_data_dir());
+    cache_folder(dir, sizeof dir);
     mkdir(dir, 0775);
     snprintf(path, sizeof path, "%s/%016llx.%s", dir, (unsigned long long)key, suffix);
     snprintf(partial, sizeof partial, "%s.part", path);
@@ -718,6 +758,7 @@ static void cache_store(uint64_t key, const char *suffix, const void *head, size
     int ok = (!head_size || fwrite(head, 1, head_size, f) == head_size) && fwrite(data, 1, size, f) == size;
     if (fclose(f)) ok = 0;
     if (!ok || rename(partial, path)) unlink(partial);
+    else names_add(path + strlen(dir) + 1);
 }
 
 /* HLSL no cache holds is compiled here (hlsl_vkd3d.c, vkd3d-shader) and kept in the cache, so any
@@ -732,99 +773,123 @@ extern int void_hlsl_compile(const char *source, size_t size, const char *entry,
     const char *const *include_names, const unsigned char *const *include_data, const uint32_t *include_sizes,
     unsigned include_count, void **code, size_t *code_size, char **messages);
 
-static int compile_on_device(uint64_t key, uint32_t src, uint32_t len, uint32_t defines, const char *function,
+extern void void_loading_service(void) __attribute__((weak));
+#include "shader_ahead.inc"
+
+#include "shader_progress.inc"
+#include "shader_work.inc"
+
+/* What the player sees of it (GameActivity.nativeShaderProgress). Written by the game's thread. */
+extern int void_loading_movie_playing(void) __attribute__((weak));
+static shader_progress progress;
+static uint64_t progress_shown, progress_begun_ns, progress_last_ns;
+
+/* On the game's thread, before each compile. */
+static void progress_compile(uint64_t material)
+{
+    static uint64_t last_material;
+    uint64_t now = void_perf_now_ns(), idle = now - progress_last_ns;
+    /* A pause inside one load (its movie still plays) does not start the count again. */
+    int same = progress_last_ns && (idle < 5000000000ull ||
+        (idle < 60000000000ull && void_loading_movie_playing && void_loading_movie_playing()));
+    if (!same) {
+        memset(&progress, 0, sizeof progress);
+        work_reset();
+        __atomic_store_n(&progress_shown, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&progress_begun_ns, now, __ATOMIC_RELAXED);
+    }
+    if (!same || material != last_material) {
+        ahead_start();
+        work_scan(&progress);
+        last_material = material;
+    }
+    __atomic_store_n(&progress_last_ns, void_perf_now_ns(), __ATOMIC_RELEASE);
+}
+
+/* After it: `guessed` when the pool had the answer or was making it. */
+static void progress_compiled(int guessed)
+{
+    progress_shader(&progress, guessed || ahead_threads <= 0 ? 1u : (uint32_t)ahead_threads);
+    __atomic_store_n(&progress_shown, progress_pack(&progress), __ATOMIC_RELAXED);
+    __atomic_store_n(&progress_last_ns, void_perf_now_ns(), __ATOMIC_RELEASE);
+}
+
+/* 0 when nothing is being compiled, else progress_pack. A few shaders now and then (the game's own
+ * start) are not worth a message. */
+uint64_t void_shader_progress(void)
+{
+    uint64_t last = __atomic_load_n(&progress_last_ns, __ATOMIC_ACQUIRE), now = void_perf_now_ns();
+    uint64_t begun = __atomic_load_n(&progress_begun_ns, __ATOMIC_RELAXED);
+    uint64_t shown = __atomic_load_n(&progress_shown, __ATOMIC_RELAXED);
+    if (!last || (now > last && now - last > 2000000000ull) || shown >> 42 < 5 || now - begun < 500000000ull) return 0;
+    return shown;
+}
+
+static int compile_on_device(uint64_t key, uint32_t src, uint32_t len, const char *macros, const char *function,
     const char *profile, uint32_t flags, const shader_includes *includes, uint32_t *out, uint32_t *hr)
 {
-    static uint64_t compiles, failures, nanoseconds;
-    char *source = (char *)malloc(len ? len : 1), *entry = strdup(function), *target = strdup(profile);
-    const char *names[256], *values[256];
-    unsigned count = 0;
-    for (uint32_t d = defines; d && MEM32(d) && count < 256; d += 8, ++count) {
-        names[count] = strdup((const char *)GPTR(MEM32(d)));
-        values[count] = strdup(MEM32(d + 4) ? (const char *)GPTR(MEM32(d + 4)) : "");
+    static uint64_t compiles, failures, waited, worked;
+    ahead_job *j = (ahead_job *)calloc(1, sizeof *j);
+    if (!j) return 0;
+    j->key = key;
+    j->flags = flags;
+    j->source = ahead_intern("", GPTR(src), len);
+    j->function = strdup(function);
+    j->profile = strdup(profile);
+    j->macros = strdup(macros);
+    uint64_t material = 0;
+    int whole = j->source && j->function && j->profile && j->macros && !includes->overflow;
+    for (int i = 0; i < includes->count && whole; ++i) {
+        j->include[i] = ahead_intern(includes->file[i].name, includes->file[i].data, includes->file[i].size);
+        if (!j->include[i]) { whole = 0; break; }
+        j->include_count = i + 1;
+        if (!strcasecmp(includes->file[i].name, "Material.usf")) material = j->include[i]->hash;
     }
-    const char *include_names[SHADER_INCLUDES];
-    const unsigned char *include_data[SHADER_INCLUDES];
-    uint32_t include_sizes[SHADER_INCLUDES];
-    for (int i = 0; i < includes->count; ++i) {
-        include_names[i] = includes->file[i].name;
-        include_data[i] = includes->file[i].data;
-        include_sizes[i] = includes->file[i].size;
-    }
-    if (source && len) memcpy(source, GPTR(src), len);
-    void *code = NULL;
-    size_t code_size = 0;
-    char *messages = NULL;
+    if (!whole) { ahead_job_free(j); return 0; }
+    progress_compile(material);
     uint64_t started = void_perf_now_ns();
-    int ok = 0;
-    if (source && entry && target) {
-        void_blocking_begin();
-        ok = void_hlsl_compile(source, len, entry, target, flags, names, values, count, include_names, include_data,
-            include_sizes, (unsigned)includes->count, &code, &code_size, &messages);
-        if (ok) {
-            /* The bytecode must suit MojoShader too: the GLES renderer translates it, and UE3 stops
-             * with appError when D3DXDisassembleShader (MojoShader's D3D profile here) fails on a
-             * shader it compiled. Bytecode MojoShader rejects is a compile error instead: UE3 then
-             * draws the material with its default one, as for any shader Windows does not compile. */
-            const MOJOSHADER_parseData *pd = MOJOSHADER_parse(MOJOSHADER_PROFILE_GLSL, "main", (const unsigned char *)code,
-                (unsigned)code_size, NULL, 0, NULL, 0, NULL, NULL, NULL);
-            if (!pd || pd->error_count) {
-                char text[600];
-                snprintf(text, sizeof text, "error X0000: the device's compiler made bytecode the port cannot translate: %s\n",
-                    pd && pd->error_count && pd->errors[0].error ? pd->errors[0].error : "MojoShader parse failed");
-                free(messages);
-                messages = strdup(text);
-                free(code);
-                code = NULL;
-                ok = 0;
-            }
-            if (pd) MOJOSHADER_freeParseData(pd);
-        }
-        void_blocking_end();
-    }
+    uint64_t not_guessed = ahead_misses;
+    j = ahead_answer(j);
     uint64_t took = void_perf_now_ns() - started;
+    progress_compiled(ahead_misses == not_guessed);
     void_perf_add(VOID_PERF_SHADER_COMPILE, took, len);
     ++compiles;
-    nanoseconds += took;
+    waited += took;
+    worked += j->took;
     int answer;
-    if (ok) {
-        *out = make_buffer(code, (uint32_t)code_size);
+    if (j->ok) {
+        *out = make_buffer(j->code, (uint32_t)j->code_size);
         /* The bytecode walker D3DXDisassembleShader and CreateVertex/PixelShader use must see all of it. */
-        if (d3d_shader_bytecode_size(((dxbuffer_t *)void_com_host(*out))->data) != (uint32_t)code_size) {
+        if (d3d_shader_bytecode_size(((dxbuffer_t *)void_com_host(*out))->data) != (uint32_t)j->code_size) {
             void_com_release((void_com_object *)void_com_host(*out));
             *out = 0;
-            free(messages);
-            messages = strdup("error X0000: the device's compiler made bytecode the port's shader reader rejects\n");
-            ok = 0;
+            free(j->messages);
+            j->messages = strdup("error X0000: the device's compiler made bytecode the port's shader reader rejects\n");
+            j->ok = 0;
         }
     }
-    if (ok) {
-        cache_store(key, DEVICE_COMPILER ".bin", NULL, 0, code, code_size);
-        answer = 1;
-    } else {
-        /* The compiler's messages, as d3dx would return them; the next run reads the same answer. */
-        const char *text = messages ? messages : "error X0000: HLSL compilation failed\n";
-        char head[32];
-        int head_size = snprintf(head, sizeof head, "hr=%08X\n", (unsigned)E_FAIL_);
-        cache_store(key, DEVICE_COMPILER ".err", head, (size_t)head_size, text, strlen(text));
-        size_t n = strlen(text);
-        *out = make_buffer(text, (uint32_t)n + 1);
+    if (j->ok) answer = 1;
+    else {
+        if (!j->messages) j->messages = strdup("error X0000: HLSL compilation failed\n");
+        *out = make_buffer(j->messages, (uint32_t)strlen(j->messages) + 1);
         *hr = E_FAIL_;
         ++failures;
         answer = -1;
         if (failures <= 16) void_log("[d3dx] %s/%s %016llx did not compile on the device: %.400s", function, profile,
-            (unsigned long long)key, text);
+            (unsigned long long)key, j->messages);
     }
+    ahead_store(j);
     if (compiles <= 4 || compiles % 50 == 0)
-        void_log("[d3dx] %llu shaders compiled on the device (%llu failed), %.1f ms average, last %s/%s %.1f ms",
-            (unsigned long long)compiles, (unsigned long long)failures, (double)nanoseconds / 1e6 / (double)compiles,
-            function, profile, (double)took / 1e6);
-    free(code); free(messages); free(source); free(entry); free(target);
-    for (unsigned i = 0; i < count; ++i) { free((void *)names[i]); free((void *)values[i]); }
+        void_log("[d3dx] %llu shaders compiled on the device (%llu failed), %.1f ms average, game waited %.1f ms average; "
+            "%llu guessed, %llu of them used, %llu not guessed; materials %u/%u, bar %.1f%%",
+            (unsigned long long)compiles, (unsigned long long)failures, (double)worked / 1e6 / (double)compiles,
+            (double)waited / 1e6 / (double)compiles, (unsigned long long)ahead_guesses, (unsigned long long)ahead_hits,
+            (unsigned long long)ahead_misses, progress.done, progress.total,
+            progress.position * 100.0 / PROGRESS_FULL);
     return answer;
 }
 
-/* Shader bytecode from the content-addressed cache <data>/shadercache, keyed by
+/* Shader bytecode from the content-addressed cache (cache_folder), keyed by
  * everything the result depends on (source, macros, entry, profile, flags and
  * the files the game's ID3DXInclude served). HLSL it does not hold is compiled
  * on the device (compile_on_device). Bytecode of the game's own d3dx9_35.dll,
@@ -838,17 +903,20 @@ static int compile_on_device(uint64_t key, uint32_t src, uint32_t len, uint32_t 
  * of messages and *hr the HRESULT, or 0 when the cache cannot answer. */
 static int cache_file(uint64_t h, const char *tag, uint32_t *out, uint32_t *hr)
 {
-    char path[1200];
+    char dir[1100], name[64], path[1200];
     size_t size = 0;
-    snprintf(path, sizeof path, "%s/shadercache/%016llx%s.bin", void_data_dir(), (unsigned long long)h, tag);
-    char *blob = read_all(path, &size);
+    cache_folder(dir, sizeof dir);
+    snprintf(name, sizeof name, "%016llx%s.bin", (unsigned long long)h, tag);
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    char *blob = names_may_have(dir, name) ? read_all(path, &size) : NULL;
     if (blob) {
         *out = make_buffer(blob, (uint32_t)size);
         free(blob);
         return 1;
     }
-    snprintf(path, sizeof path, "%s/shadercache/%016llx%s.err", void_data_dir(), (unsigned long long)h, tag);
-    blob = read_all(path, &size);
+    snprintf(name, sizeof name, "%016llx%s.err", (unsigned long long)h, tag);
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    blob = names_may_have(dir, name) ? read_all(path, &size) : NULL;
     if (!blob) return 0;
     unsigned long code = 0;
     char *messages = blob;
@@ -905,15 +973,11 @@ static int shader_service(uint32_t src, uint32_t len, uint32_t defines, uint32_t
         free_includes(&includes);
         return answer;
     }
-    static int wait_seconds = -1;          /* VOID_SHADER_WAIT: the PC-side service of development */
-    if (wait_seconds < 0) {
-        const char *wait = getenv("VOID_SHADER_WAIT");
-        wait_seconds = wait && atoi(wait) > 0 ? atoi(wait) : 0;
-    }
+    int wait_seconds = cache_wait_seconds();
     int device = 0;
     if (function[0] != '@') {
-        device = compile_on_device(h, src, len, defines, function, profile, flags, &includes, out, hr);
-        if (device > 0) { free_includes(&includes); return 1; }
+        device = compile_on_device(h, src, len, macros, function, profile, flags, &includes, out, hr);
+        if (device > 0 && !record_compiled()) { free_includes(&includes); return 1; }
     } else if (!wait_seconds) {
         /* D3DXDisassembleShader/D3DXAssembleShader answer from MojoShader; UE3 disassembles every
          * shader it compiles (for its instruction count), so these misses are not recorded. */
@@ -950,6 +1014,7 @@ static int shader_service(uint32_t src, uint32_t len, uint32_t defines, uint32_t
             profile, flags, (unsigned long long)h, len, includes.count, includes.overflow ? ", list truncated" : "");
     }
     free_includes(&includes);
+    if (device > 0) return 1;
     if (device < 0) return -1;              /* the device compiler's error, as Windows reports one */
     /* Development: wait for the PC-side service (tools/shader_service.py --watch). */
     int wait_ms = wait_seconds * 1000;

@@ -12,7 +12,8 @@ var config int touchGyroMode;
 var config float touchGyroSensitivity;
 var config string renderer, language;
 var config int fpsLimit;
-var config bool fsr1, antialias;
+// At most one of fsr1 and sgsr1 is set: the "upscaler" list writes both.
+var config bool fsr1, sgsr1, antialias;
 var config int executionMode;
 var config bool deviceVibration;
 

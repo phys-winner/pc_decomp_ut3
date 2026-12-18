@@ -11,23 +11,23 @@
 extern int d3d_vk_active;
 
 static struct {
-    uint32_t device,scratch,texture[3],surface[3],shader[3];
+    uint32_t device,scratch,texture[3],surface[3],shader[RHI_POSTFX_SHADERS];
     uint32_t width,height,input_w,input_h;
     int busy,reported,frame_done;
 } postfx;
 
 void void_postfx_present(uint32_t device){if(rhi_postfx_frame_pending)rhi_postfx_present(device);if(!device||device==postfx.device)postfx.frame_done=0;}
 
-/* The choices of this run: 1 FSR1, 2 FXAA. Read once: every DrawPrimitiveUP asks, and two
+/* The choices of this run: 1 FSR1, 2 FXAA, 4 SGSR1 (instead of FSR1). Read once: every DrawPrimitiveUP asks, and two
  * getenv scans per draw cost the game thread time. */
-enum { POSTFX_FSR1 = 1, POSTFX_FXAA = 2 };
+enum { POSTFX_FSR1 = 1, POSTFX_FXAA = 2, POSTFX_SGSR1 = 4 };
 static int postfx_choices = -1;
 static int postfx_enabled(void)
 {
     int choices = __atomic_load_n(&postfx_choices, __ATOMIC_RELAXED);
     if (choices < 0) {
-        const char *fsr = getenv("UT3_FSR1"), *aa = getenv("UT3_ANTIALIAS");
-        choices = (fsr && atoi(fsr) ? POSTFX_FSR1 : 0) | (aa && atoi(aa) ? POSTFX_FXAA : 0);
+        const char *fsr = getenv("UT3_FSR1"), *aa = getenv("UT3_ANTIALIAS"), *sgsr = getenv("UT3_SGSR1");
+        choices = (sgsr && atoi(sgsr) ? POSTFX_SGSR1 : fsr && atoi(fsr) ? POSTFX_FSR1 : 0) | (aa && atoi(aa) ? POSTFX_FXAA : 0);
         __atomic_store_n(&postfx_choices, choices, __ATOMIC_RELAXED);
     }
     return choices;
@@ -44,16 +44,17 @@ unsigned rhi_postfx_choices(void)
 }
 
 /* Immutable host shaders live as long as the backend program cache, like
- * Vulkan's screen vertex shader. No guest object or COM allocation. */
+ * Vulkan's screen vertex shader. No guest object or COM allocation. Number 3 is
+ * the plan's name for the original scene draw, not a kernel. */
+static const uint32_t *const postfx_code[RHI_POSTFX_SHADERS]={fsr_easu,fsr_rcas,postfx_aa,NULL,sgsr1};
+static const uint32_t postfx_size[RHI_POSTFX_SHADERS]={sizeof fsr_easu,sizeof fsr_rcas,sizeof postfx_aa,0,sizeof sgsr1};
 d3d_shader *rhi_postfx_shader(unsigned index)
 {
-    static d3d_shader shaders[3];
-    if(index>=3)return NULL;
+    static d3d_shader shaders[RHI_POSTFX_SHADERS];
+    if(index>=RHI_POSTFX_SHADERS||!postfx_code[index])return NULL;
     d3d_shader *s=&shaders[index];
     if(s->bytecode)return s;
-    const uint32_t *code[]={fsr_easu,fsr_rcas,postfx_aa};
-    const uint32_t sizes[]={sizeof fsr_easu,sizeof fsr_rcas,sizeof postfx_aa};
-    s->pixel=1;s->bytecode=(uint8_t *)code[index];s->size=sizes[index];
+    s->pixel=1;s->bytecode=(uint8_t *)postfx_code[index];s->size=postfx_size[index];
     if(!d3d_vk_active){
         s->parse=MOJOSHADER_parse(MOJOSHADER_PROFILE_GLSLES3,"main",s->bytecode,s->size,NULL,0,NULL,0,NULL,NULL,NULL);
         if(!s->parse||s->parse->error_count){
@@ -65,11 +66,11 @@ d3d_shader *rhi_postfx_shader(unsigned index)
     return s;
 }
 
-JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativePostfx(JNIEnv *env,jclass cls,jboolean fsr,jboolean aa)
+JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativePostfx(JNIEnv *env,jclass cls,jboolean fsr,jboolean sgsr,jboolean aa)
 {
     (void)env;(void)cls;
     __atomic_store_n(&postfx_choices, -1, __ATOMIC_RELAXED);
-    return setenv("UT3_FSR1",fsr?"1":"0",1)||setenv("UT3_ANTIALIAS",aa?"1":"0",1)?errno:0;
+    return setenv("UT3_FSR1",fsr?"1":"0",1)||setenv("UT3_SGSR1",sgsr?"1":"0",1)||setenv("UT3_ANTIALIAS",aa?"1":"0",1)?errno:0;
 }
 
 static uint32_t fxcall(uint32_t object,unsigned slot,unsigned count,const uint32_t *values)
@@ -87,7 +88,8 @@ void void_postfx_reset(uint32_t device)
     if(!postfx.busy&&rhi_postfx_lifecycle_active)rhi_postfx_reset(device);
     if(postfx.busy||device!=postfx.device)return;
     postfx.busy=1;
-    for(unsigned i=0;i<3;++i){fxrelease(&postfx.surface[i]);fxrelease(&postfx.texture[i]);fxrelease(&postfx.shader[i]);}
+    for(unsigned i=0;i<3;++i){fxrelease(&postfx.surface[i]);fxrelease(&postfx.texture[i]);}
+    for(unsigned i=0;i<RHI_POSTFX_SHADERS;++i)fxrelease(&postfx.shader[i]);
     if(postfx.scratch)void_gfree(postfx.scratch);
     memset(&postfx,0,sizeof postfx);
 }
@@ -100,12 +102,13 @@ static int fxresources(uint32_t device,uint32_t w,uint32_t h,uint32_t iw,uint32_
     postfx.device=device;postfx.width=w;postfx.height=h;postfx.input_w=iw;postfx.input_h=ih;
     postfx.scratch=void_galloc(4096);
     uint32_t s=postfx.scratch;
-    const uint32_t *programs[]={fsr_easu,fsr_rcas,postfx_aa};
-    const size_t sizes[]={sizeof fsr_easu,sizeof fsr_rcas,sizeof postfx_aa};
-    for(unsigned i=0;i<3;++i){
-        uint32_t code=void_galloc((uint32_t)sizes[i]);memcpy(GPTR(code),programs[i],sizes[i]);
+    for(unsigned i=0;i<RHI_POSTFX_SHADERS;++i){
+        if(!postfx_code[i])continue;
+        uint32_t code=void_galloc(postfx_size[i]);memcpy(GPTR(code),postfx_code[i],postfx_size[i]);
         uint32_t hr=FX(device,106,code,s);void_gfree(code);if(hr)return 0;
         postfx.shader[i]=MEM32(s);
+    }
+    for(unsigned i=0;i<3;++i){
         if(FX(device,23,i==2?w:iw,i==2?h:ih,1,1,21,0,s,0))return 0;
         postfx.texture[i]=MEM32(s);
         if(FX(postfx.texture[i],18,0,s))return 0;
@@ -128,7 +131,10 @@ static int fxpass(uint32_t source,uint32_t target,unsigned shader,uint32_t w,uin
         (float)iw,(float)ih,1.f/iw,1.f/ih};
     if(shader==1)constants[0]=.5f;
     memcpy(GPTR(s+640),constants,sizeof constants);
-    int ok=!(FX(d,37,0,target)||FX(d,47,s+384)||FX(d,65,0,source)||FX(d,107,postfx.shader[shader])||
+    /* SGSR1 starts from the bilinear sample; the other kernels read texel centers. */
+    uint32_t filter=shader==4?2:1;
+    int ok=!(FX(d,69,0,5,filter)||FX(d,69,0,6,filter)||
+        FX(d,37,0,target)||FX(d,47,s+384)||FX(d,65,0,source)||FX(d,107,postfx.shader[shader])||
         FX(d,109,0,s+640,5)||FX(d,83,5,2,s+512,24));
     return ok;
 }
@@ -136,7 +142,7 @@ static int fxpass(uint32_t source,uint32_t target,unsigned shader,uint32_t w,uin
 /* Called before the original UP draw. A full-screen scene resolve precedes all HUD draws. */
 int void_postfx_draw(uint32_t device,unsigned slot,const uint32_t *a,uint32_t *result)
 {
-    int choices=postfx_enabled(),fsr=choices&POSTFX_FSR1,aa=choices&POSTFX_FXAA;
+    int choices=postfx_enabled(),fsr=choices&POSTFX_FSR1,sgsr=choices&POSTFX_SGSR1,aa=choices&POSTFX_FXAA;
     int compare=rhi_postfx_compare_enabled&&!postfx.busy;
     if(compare)rhi_postfx_legacy_begin(device,slot,a,(unsigned)choices,postfx.frame_done||!choices);
     if(postfx.busy||postfx.frame_done||!choices){if(compare)rhi_postfx_legacy_end(0);return 0;}
@@ -172,7 +178,7 @@ int void_postfx_draw(uint32_t device,unsigned slot,const uint32_t *a,uint32_t *r
     if(!((fabsf(spanx-2)<.02f&&fabsf(spany-2)<.02f)||(fabsf(spanx-w)<2&&fabsf(spany-h)<2)))goto done;
     uint32_t iw=(uint32_t)lroundf((hi[0]-lo[0])*tw),ih=(uint32_t)lroundf((hi[1]-lo[1])*th);
     if(iw<w/4||ih<h/4||iw>w||ih>h||lo[0]<-.01f||lo[1]<-.01f||hi[0]>1.01f||hi[1]>1.01f)goto done;
-    if(!fsr){iw=w;ih=h;}
+    if(!fsr&&!sgsr){iw=w;ih=h;}
     if(!fxresources(device,w,h,iw,ih))goto done;
     if(compare){
         rhi_postfx_legacy_resources(postfx.texture,postfx.surface,postfx.shader);
@@ -193,13 +199,14 @@ int void_postfx_draw(uint32_t device,unsigned slot,const uint32_t *a,uint32_t *r
         FX(device,57,194,0)||FX(device,57,22,1)||FX(device,69,0,1,3)||FX(device,69,0,2,3)||
         FX(device,69,0,5,1)||FX(device,69,0,6,1)||FX(device,69,0,11,0))goto restore;
     uint32_t input=postfx.texture[0];
-    if(aa){if(!fxpass(input,fsr?postfx.surface[1]:rt,2,iw,ih,iw,ih))goto restore;input=postfx.texture[1];}
+    if(aa){if(!fxpass(input,fsr||sgsr?postfx.surface[1]:rt,2,iw,ih,iw,ih))goto restore;input=postfx.texture[1];}
     if(fsr){
         if(!fxpass(input,postfx.surface[2],0,w,h,iw,ih)||!fxpass(postfx.texture[2],rt,1,w,h,w,h))goto restore;
     }
+    if(sgsr&&!fxpass(input,rt,4,w,h,iw,ih))goto restore;
     handled=1;
     postfx.frame_done=1;
-    if(!postfx.reported++)void_log("[postfx] scene %ux%u -> %ux%u, FSR1 EASU/RCAS %s, FXAA %s; HUD follows",iw,ih,w,h,fsr?"on":"off",aa?"on":"off");
+    if(!postfx.reported++)void_log("[postfx] scene %ux%u -> %ux%u, FSR1 EASU/RCAS %s, SGSR1 %s, FXAA %s; HUD follows",iw,ih,w,h,fsr?"on":"off",sgsr?"on":"off",aa?"on":"off");
 restore:
     FX(device,37,0,rt);FX(device,39,ds);
     if(state)FX(state,5);

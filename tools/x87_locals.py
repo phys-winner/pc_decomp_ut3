@@ -401,10 +401,14 @@ FUNCTION_END = re.compile(rb'\n\}\r?\n')
 COMMENT_ADDR = re.compile(rb'/\* 0x([0-9A-F]{8}): ')
 LABEL_LINE = re.compile(rb'^L_([0-9A-F]{8}):')
 TOKEN = re.compile(rb'fp_push_i64\(|fp_push\(|fp_pop\(\)|fp_xch\(|_st\[(\d+)\]|g_st_i64\[(\d+)\]'
-                   rb'|\b(?:g_st|_st|g_st_i64|_fp_top|g_fp_top|g_fp_sp|g_st_win|g_st_i64_win|fp_window_\w+|'
+                   rb'|fp_occupy\(\d+\)|\blift32_fist_status\b|\b(?:g_st|_st|g_st_i64|_fp_top|g_fp_top|g_fp_sp|g_st_win|g_st_i64_win|fp_window_\w+|'
                    rb'void_fpu_remainder|void_fpu_state|fp_push_impl|fp_pop_impl)\b')
+INLINE_COMMENT = re.compile(rb'/\*.*?\*/')
 CALL_START = re.compile(rb'RECOMP_(?:CALL_P|ICALL_P|CALL|ICALL)\(')
-SKIP_BODY = (b'RECOMP_EH_ENTER', b'void_fpu_remainder', b'void_fpu_state')
+SKIP_BODY = (b'RECOMP_EH_ENTER', b'void_fpu_remainder', b'void_fpu_state',
+             b'lift32_env', b'lift32_fninit', b'lift32_fscale')
+# fptan and fsincos leave the stack alone for an operand out of range: an unknown depth.
+CONDITIONAL_PUSH = re.compile(rb'lift32_trig_reduced[^\n]*fp_push\(')
 
 
 def slot(n):
@@ -472,6 +476,13 @@ class Rewriter:
                 a, b = self.use(depth - 1), self.use(depth - 1 - k)
                 out.append(b'X87_XCH(%s, %s, %s, %s)' % (slot(a), islot(a), slot(b), islot(b)))
                 pos = end
+            elif tok == b'lift32_fist_status':
+                out.append(b'lift32_fist_local')
+                pos = m.end()
+            elif tok.startswith(b'fp_occupy('):
+                # A named slot is never empty; the global tags and depth are not this body's.
+                out.append(b'lift32_clear_c1()')
+                pos = m.end()
             elif m.group(1) is not None:
                 out.append(slot(self.use(depth - 1 - int(m.group(1)))))
                 pos = m.end()
@@ -486,8 +497,13 @@ class Rewriter:
 
 def transform_function(name, body, info):
     """Rewrite one body; raise Unsupported to leave it on the window."""
-    if any(marker in body for marker in SKIP_BODY):
+    if any(marker in body for marker in SKIP_BODY) or CONDITIONAL_PUSH.search(body):
         raise Unsupported('excluded body')
+    # f*p st(0) writes the discarded result and then pops. Replacing fp_pop()
+    # with the slot expression leaves `(void)<slot>` and drops the pop. Keep
+    # the whole body on the global window so the compiled copy still pops.
+    if b'_st[0] = _r; (void)fp_pop();' in body:
+        raise Unsupported('self-pop')
     if not TOKEN.search(body) and not info.get('calls'):
         return None
     c, p = info['c'], info['p']
@@ -520,8 +536,12 @@ def transform_function(name, body, info):
             current, start_depth = address, depth
         else:
             address = None
-        cut = line.find(b'/*')
+        # Only the address comment ends the code: the generator also writes comments between statements
+        # (`{ g_st_i64[0] = 0; /* invalidate FILD shadow */ _st[0] *= ...; /* 0x...: fmul */ }`).
+        cut = cm.start() if cm else -1
         code, tail = (line, b'') if cut < 0 else (line[:cut], line[cut:])
+        if TOKEN.search(INLINE_COMMENT.sub(b'', tail)):
+            raise Unsupported('x87 code after the address comment')
         call = CALL_START.search(code)
         if call and address in calls:
             cg, pg = calls[address]

@@ -14,6 +14,35 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import x87_slots
 
+# The lift32 math test compiles one localized status probe. The Android build
+# still localizes through tools/x87_locals.py and does not apply these bytes.
+FPU_LOCAL = (b"#undef _st\n#undef _fp_top\n#define _st l_st\n#define _fp_top l_fp_top\n"
+             b"#undef fp_occupy\n#define fp_occupy(i) lift32_occupy(&l_fpu_tw, &l_fp_top, &g_fpu_top_bias, (i))\n"
+             b"#undef lift32_status\n"
+             b"#define lift32_status() ((uint16_t)((lift32_status() & ~0x3800u) | "
+             b"(((g_fpu_top_bias - (unsigned)l_fp_top) & 7u) << 11)))\n"
+             b"#undef fp_push\n#undef fp_pop\n#undef fp_xch\n"
+             b"#define fp_push(v) fp_push_tagged_local_impl(l_st, l_st_i64, &l_fp_top, &l_fpu_tw, &g_fpu_top_bias, (v))\n"
+             b"#define fp_pop() fp_pop_tagged_local_impl(l_st, l_st_i64, &l_fp_top, &l_fpu_tw, &g_fpu_top_bias)\n"
+             b"#define fp_xch(i) (fp_xch_local_impl(l_st, l_st_i64, (i)), lift32_clear_c1())\n"
+             b"#undef RECOMP_FP_OUT\n#undef RECOMP_FP_IN\n"
+             b"#define RECOMP_FP_OUT() (memcpy(g_st, l_st, sizeof l_st), "
+             b"memcpy(g_st_i64, l_st_i64, sizeof l_st_i64), g_fp_top = l_fp_top, "
+             b"g_fpu_tw = l_fpu_tw)\n"
+             b"#define RECOMP_FP_IN() (memcpy(l_st, g_st, sizeof l_st), "
+             b"memcpy(l_st_i64, g_st_i64, sizeof l_st_i64), l_fp_top = g_fp_top, l_fpu_tw = g_fpu_tw)\n")
+FPU_GLOBAL = (b"#undef _st\n#undef _fp_top\n#define _st g_st\n#define _fp_top g_fp_top\n"
+              b"#undef fp_occupy\n#define fp_occupy(i) lift32_occupy(&g_fpu_tw, &g_fp_top, &g_fpu_top_bias, (i))\n"
+              b"#undef lift32_status\n"
+              b"#undef RECOMP_FP_DEPTH\n#undef RECOMP_FP_EMPTY_WORD\n#undef RECOMP_FP_TAG_WORD\n"
+              b"#undef fp_push\n#undef fp_pop\n#undef fp_xch\n"
+              b"#define fp_push(v) fp_push_impl(_st, &_fp_top, (v))\n"
+              b"#define fp_pop() fp_pop_impl(_st, &_fp_top)\n"
+              b"#define fp_xch(i) do { double _t = _st[0]; _st[0] = _st[i]; _st[i] = _t; "
+              b"int64_t _ti = g_st_i64[0]; g_st_i64[0] = g_st_i64[i]; g_st_i64[i] = _ti; lift32_clear_c1(); } while (0)\n"
+              b"#undef RECOMP_FP_OUT\n#undef RECOMP_FP_IN\n"
+              b"#define RECOMP_FP_OUT() ((void)0)\n#define RECOMP_FP_IN() ((void)0)\n")
+
 # Lifted modules whose functions keep their x87 stack in C locals (tools/x87_slots.py): the game's own
 # scalar float code, PhysXCore (its CPU solver carries the PhysX Mod Pack maps), the PhysX cooking and
 # character libraries, and Bink, Vorbis and the resampler. A function with another x87 interface keeps
@@ -52,7 +81,7 @@ UE3_NATIVE_TARGETS = [
 ]
 PHYSX_NATIVE_TARGETS = ["sub_1E21D930", "sub_1E1E5840"]
 WRAPS = [
-    "sub_00F75DB0", "sub_00486270", "sub_00C85710", "sub_006BD790", "sub_00C12290", "sub_00B6AF10", "sub_010FC820",
+    "sub_00F75DB0", "sub_00486270", "sub_00C85710", "sub_006B4F80", "sub_00E7FDB0", "sub_00E5F9B0", "sub_00C12290", "sub_00B6AF10", "sub_010FC820",
     "sub_1E23D3A0", "sub_1E23A700", "sub_1E23D300", "sub_1E213B70",  # PhysX collision/pair kernels
 ] + UE3_NATIVE_TARGETS + PHYSX_NATIVE_TARGETS
 # These native entries preserve the lifted summary's caller-visible contract (0x17, flags dead).
@@ -91,6 +120,8 @@ SEPARATED_HOST_SOURCES = (
     "collision_native.c", "crt_native.c", "particle_native.c", "physx_kernels_native.c",
 )
 SDK = Path(os.environ.get("ANDROID_SDK_ROOT", Path.home() / "AppData/Local/Android/Sdk"))
+TARGET = LIFTED_TARGET.split("=", 1)[1]
+CLANG = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/27.2.12479018")) / "toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
 MOJO_SOURCES = ["mojoshader.c", "mojoshader_common.c", "mojoshader_assembler.c",
                 "mojoshader_preprocessor.c", "mojoshader_lexer.c",
                 "profiles/mojoshader_profile_common.c", "profiles/mojoshader_profile_glsl.c",

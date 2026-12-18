@@ -17,7 +17,7 @@ int main(void)
             rhi_mode=mode;unsigned old=compat_calls,calls=backend_calls;
             assert(api_draw_indexed_primitive_up(&device,0x200,5,4,4,2,2049,102,4096,24)==D3D_OK);
             drain();assert(compat_calls==old && backend_calls==calls+1);
-            assert(last.vb==96 && last.vhash==draw_hash_bytes(1,GPTR(4096+96),96));
+            assert(last.vb==96 && !memcmp(captured_vertices,GPTR(4096+96),96));
         }
         /* Direct mode 2 separately compares the actual referenced slice even
          * when the old prefix-probe gate excludes postfx entirely. */

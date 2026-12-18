@@ -123,16 +123,23 @@ source hashes in `dependencies-textures.json` use LF line endings.
 reader and cache writer are in `android/texconv/`; the shared codec wrapper derives
 from that port. The APK includes both upstream notices under `native-licenses/`.
 
-## OpenSpy compatibility
+## Master server compatibility (UT3.sk, OpenSpy)
 
 The port implements the service endpoint, authentication key and lowercase MD5
-changes identified in the user's `mods/fix_mp/dinput8.dll` (the UT3 OpenSpy proxy).
-The implementation is `android/host/openspy.c`; no code from the DLL is loaded or
-distributed. The original game files remain unchanged. Upstream project:
-<https://github.com/openspy/ut3-proxy>.
+changes first identified in the user's `mods/fix_mp/dinput8.dll` (the UT3 OpenSpy
+proxy, <https://github.com/openspy/ut3-proxy>). The host names, URLs and the public
+verification key are now those of the community service UT3.sk
+(<https://ut3.sk/en/master-server>), read from its Windows patch. The implementation
+is `android/host/openspy.c`; no code from either DLL is loaded or distributed. The
+original game files remain unchanged.
+
 # AMD FidelityFX
 
 FSR1 EASU/RCAS use AMD's scalar kernels, adapted to Shader Model 3 with individual texture samples and float constants. Source: https://github.com/GPUOpen-Effects/FidelityFX-FSR at a21ffb8f6c13233ba336352bdff293894c706575, MIT licence in reference/fsr1/FSR1-MIT.txt.
+
+# Snapdragon Game Super Resolution 1
+
+SGSR 1 (edge direction) is Qualcomm's original shader with its GLSL bindings replaced, adapted to Shader Model 3 with individual texture samples. Source: https://github.com/SnapdragonGameStudios/snapdragon-gsr at d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e, `sgsr/v1/include/glsl/sgsr1_shader_mobile_edge_direction.frag`, BSD-3-Clause licence in reference/sgsr1/SGSR1-BSD-3-Clause.txt.
 
 ## HLSL compiler (vkd3d-shader)
 

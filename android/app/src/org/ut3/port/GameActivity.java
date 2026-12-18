@@ -39,11 +39,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native void nativeSurface(Surface surface);
     static native int nativeStart(String userdata, String renderer, boolean fixedSeed, int renderWidth,
                                   int renderHeight, int executionMode, AssetManager assets);
-    static native int nativePostfx(boolean fsr1, boolean antialias);
+    static native int nativePostfx(boolean fsr1, boolean sgsr1, boolean antialias);
     static native int nativeStatus();
     static native void nativePause(boolean paused);
     static native void nativeKey(int vk, boolean down);
     static native boolean nativePointer(float x, float y, boolean relative);
+    static native void nativeMouse(int dx, int dy, int wheel, int changed, int held);
     static native boolean nativeUiBegin(long context);
     static native int nativeUiControl(long context);
     static native boolean nativeUiScroll(int steps, long context);
@@ -54,6 +55,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     static native void nativeSkipMovie();
     /** Whether the engine shows a full-screen movie (startup, loading, campaign). */
     static native boolean nativeMoviePlaying();
+    /** Shaders being compiled in a load: 0, or shaders << 42 | materials done << 26 | materials to compile << 10 | position 0..1000. */
+    static native long nativeShaderProgress();
     /** Bit 32 mutes the gamepad. Bits 16-31 and 0-15 are the original left and right motor speeds. */
     static native long nativeRumble();
     static native boolean nativeTouchStick(float x, float y, long context);
@@ -101,6 +104,48 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
        APK carries no launcher. */
     private Launch launch;
     private FrameLayout root;
+    private android.widget.LinearLayout shaderPanel;
+    private TextView shaderText;
+    private android.widget.ProgressBar shaderBar;
+    /** The game's thread stands still while it compiles a map's shaders: say so, and how far it is. */
+    private final Runnable shaderPoll = new Runnable() {
+        @Override public void run() {
+            long state = nativeShaderProgress();
+            if (state == 0) shaderPanel.setVisibility(View.GONE);
+            else {
+                int shaders = (int)(state >>> 42), done = (int)(state >>> 26) & 0xFFFF, total = (int)(state >>> 10) & 0xFFFF;
+                String text = say("Compiling shaders", "Компиляция шейдеров", "Shader werden kompiliert", "Kompilowanie shaderów") + ": " + shaders;
+                if (total > 0) text += "\n" + say("Materials", "Материалы", "Materialien", "Materiały") + ": " + done + " / " + total;
+                text += "\n" + say("Needed once for each new map", "Нужно один раз для каждой новой карты",
+                    "Nur einmal je neuer Karte nötig", "Potrzebne raz dla każdej nowej mapy");
+                shaderText.setText(text);
+                shaderBar.setIndeterminate(total == 0);
+                if (total > 0) { shaderBar.setMax(1000); shaderBar.setProgress((int)state & 1023); }
+                shaderPanel.setVisibility(View.VISIBLE);
+            }
+            handler.postDelayed(this, 250);
+        }
+    };
+    private void addShaderPanel() {
+        float density = getResources().getDisplayMetrics().density;
+        int pad = Math.round(12 * density);
+        shaderPanel = new android.widget.LinearLayout(this);
+        shaderPanel.setOrientation(android.widget.LinearLayout.VERTICAL);
+        shaderPanel.setPadding(2 * pad, pad, 2 * pad, pad);
+        shaderPanel.setBackgroundColor(0xC0000000);
+        shaderText = new TextView(this);
+        shaderText.setTextColor(0xFFFFFFFF);
+        shaderText.setTextSize(16);
+        shaderText.setGravity(Gravity.CENTER);
+        shaderPanel.addView(shaderText, new android.widget.LinearLayout.LayoutParams(-1, -2));
+        shaderBar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        shaderPanel.addView(shaderBar, new android.widget.LinearLayout.LayoutParams(-1, -2));
+        shaderPanel.setVisibility(View.GONE);
+        FrameLayout.LayoutParams place = new FrameLayout.LayoutParams(Math.round(340 * density), -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        place.bottomMargin = Math.round(24 * density);
+        root.addView(shaderPanel, place);
+        handler.postDelayed(shaderPoll, 1000);
+    }
     private FpsOverlay fpsOverlay;
     /** The activity the native renderer failure reaches (onRendererFailed has no instance). */
     private static java.lang.ref.WeakReference<GameActivity> current = new java.lang.ref.WeakReference<>(null);
@@ -510,6 +555,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         status.setGravity(Gravity.CENTER);
         FrameLayout.LayoutParams label = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         root.addView(status, label);
+        addShaderPanel();
         status.setOnClickListener(v -> {
             if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
                 Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -592,6 +638,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             GameSettings.prepareNativeUi(engine, game, userdata, asset("AndroidPort.u"),
                 GameSettings.displayOptions(new String(asset(options), StandardCharsets.UTF_8), displayRates(),
                     GameSettings.openAlSupported(userdata, Build.VERSION.SDK_INT)));
+            if (GameSettings.signInCleared)
+                try { android.system.Os.setenv("UT3_SIGN_IN_CLEARED", "1", true); }
+                catch (android.system.ErrnoException ignored) { /* only a log line */ }
             if (!language.equals(preferred)) {
                 portPreferences.put("language", language);
                 portPreferences.save();
@@ -603,9 +652,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             return;
         }
         int fps = fpsLimit();
-        int error = nativePostfx(portPreferences.getBoolean("fsr1",false),portPreferences.getBoolean("antialias",false));
+        int error = nativePostfx(portPreferences.getBoolean("fsr1",false),portPreferences.getBoolean("sgsr1",false),portPreferences.getBoolean("antialias",false));
         if (error == 0) error = nativeConfigure(fps, getIntent().getIntExtra("queryWaitUs", 0),
             getIntent().getIntExtra("precacheWaitUs", 50), getIntent().getBooleanExtra("benchmark", false));
+        // Many small files: the app's own storage opens them far faster than shared storage.
+        try { android.system.Os.setenv("UT3_CACHE_DIR", getNoBackupFilesDir().getPath(), true); }
+        catch (android.system.ErrnoException ignored) { /* the cache stays in userdata */ }
         if (error == 0) error = nativeStart(userdata.getAbsolutePath(), renderer, getIntent().getBooleanExtra("fixedSeed", false), renderWidth, renderHeight,
             portPreferences.getInt("executionMode", 0) == 1 ? 1 : 0, getAssets());
         if (error != 0) {
@@ -669,6 +721,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
     @Override protected void onDestroy() {
         handler.removeCallbacks(progress);
+        handler.removeCallbacks(shaderPoll);
         if (fpsOverlay != null) fpsOverlay.stop();
         settingsIO.shutdown();
         super.onDestroy();
@@ -698,11 +751,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private long backDownTime = -1;
     private boolean backConsumed;
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        if (started && controls != null && controls.gamepadMotion(event)) return true;
+        if (started && controls != null && (controls.gamepadMotion(event) || controls.mouseMotion(event))) return true;
         return super.dispatchGenericMotionEvent(event);
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode(), vk = 0;
+        if (started && controls != null && controls.mouseKey(event)) return true;
         if (started && controls != null && key != KeyEvent.KEYCODE_BACK && controls.gamepadKey(event)) return true;
         if (key == KeyEvent.KEYCODE_BACK) {
             if (!started) {

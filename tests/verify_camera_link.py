@@ -73,7 +73,7 @@ def verify(path, objects, wrapper):
         for target,files,count,guest in [
             ('sub_00486270',['functions_0312.o'],2,0x486270),
             ('sub_00C85710',['functions_0095.o','functions_0312.o','functions_0337.o'],4,0xC85710),
-            ('sub_006BD790',[],0,0x6BD790)]:
+            ('sub_006B4F80',[],0,0x6B4F80),('sub_00E7FDB0',[],0,0xE7FDB0),('sub_00E5F9B0',[],0,0xE5F9B0)]:
             wrapped=symbols['__wrap_'+target]['st_value'];real=symbols[target]['st_value'];assert wrapped!=real
             callers=[]
             for filename in files:
@@ -96,7 +96,7 @@ def main():
     report={'status':'PASS_REAL_AOT_ELF_CAMERA_WRAPPERS','elf_sha256':hashlib.sha256(args.elf.read_bytes()).hexdigest(),
             'edges':verify(args.elf,args.objects,args.wrapper_object),'device_executed':False}
     args.output.write_text(json.dumps(report,indent=2)+'\n')
-    print('PASS real AOT ELF: 2 ctor and 4 CalcSceneView calls, 3 dispatch pointers, and all wrapper-to-original edges')
+    print('PASS real AOT ELF: 2 ctor and 4 CalcSceneView calls, 5 dispatch pointers, and all wrapper-to-original edges')
 
 
 if __name__=='__main__':main()

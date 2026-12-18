@@ -44,13 +44,14 @@ public class PreferencesCheck {
         assert !new File(ini.getPath()+".tmp").exists();
         loaded.put("touchX0",.4f); loaded.put("lastLayoutRevision",3); loaded.save();
         byte[] nativeBefore=java.nio.file.Files.readAllBytes(ini.toPath());
-        loaded.put("touchX0",.5f); loaded.put("touchSizeFire",96); loaded.put("touchHiddenJump",true);
+        loaded.put("touchX0",.5f); loaded.put("touchSizeFire",96); loaded.put("touchHiddenJump",true); loaded.put("touchButtonOpacityJump","40");
         loaded.put("touchInputPromptDisabled",true); loaded.save();
         assert java.util.Arrays.equals(nativeBefore,java.nio.file.Files.readAllBytes(ini.toPath())):"Layout must not overwrite Unreal's cached config";
         PortPreferences withLayout=new PortPreferences(root);
         assert withLayout.getFloat("touchX0",0)==.5f;
         assert withLayout.getInt("lastLayoutRevision",0)==3;
-        assert withLayout.getInt("touchSizeFire",0)==96 && withLayout.getBoolean("touchHiddenJump",false);
+        assert withLayout.getInt("touchSizeFire",0)==96 && withLayout.getBoolean("touchHiddenJump",false) &&
+            withLayout.getInt("touchButtonOpacityJump",100)==40 && withLayout.getInt("touchButtonOpacityFire",100)==100;
         assert withLayout.getBoolean("touchInputPromptDisabled",false);
         assert nativeBefore[0]==(byte)0xff && nativeBefore[1]==(byte)0xfe;
         String changed=GameSettings.read(ini).replace("language=FRA","Language=RUS").replace("touchlefthanded=true","TouchLeftHanded=True")

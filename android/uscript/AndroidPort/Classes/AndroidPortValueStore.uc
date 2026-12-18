@@ -35,7 +35,6 @@ event GetSupportedScriptFields(out array<UIDataProviderField> out_Fields)
     AddScriptField(out_Fields, 'touchStaticStick', DATATYPE_Property);
     AddScriptField(out_Fields, 'weaponBarScale', DATATYPE_RangeProperty);
     AddScriptField(out_Fields, 'weaponWheelScale', DATATYPE_RangeProperty);
-    AddScriptField(out_Fields, 'fsr1', DATATYPE_Property);
     AddScriptField(out_Fields, 'antialias', DATATYPE_Property);
 }
 
@@ -101,7 +100,6 @@ event bool GetFieldValue(string FieldName, out UIProviderScriptFieldValue FieldV
     case 'touchWeaponButtonSwipe': FieldValue.StringValue = Settings.touchWeaponButtonSwipe ? "1" : "0"; return true;
     case 'touchWeaponTap': FieldValue.StringValue = Settings.touchWeaponTap ? "1" : "0"; return true;
     case 'touchStaticStick': FieldValue.StringValue = Settings.touchStaticStick ? "1" : "0"; return true;
-    case 'fsr1': FieldValue.StringValue = Settings.fsr1 ? "1" : "0"; return true;
     case 'antialias': FieldValue.StringValue = Settings.antialias ? "1" : "0"; return true;
     }
     return false;
@@ -147,7 +145,6 @@ event bool SetFieldValue(string FieldName, const out UIProviderScriptFieldValue 
         case 'touchWeaponButtonSwipe': Settings.touchWeaponButtonSwipe = Enabled; break;
         case 'touchWeaponTap': Settings.touchWeaponTap = Enabled; break;
         case 'touchStaticStick': Settings.touchStaticStick = Enabled; break;
-        case 'fsr1': Settings.fsr1 = Enabled; break;
         case 'antialias': Settings.antialias = Enabled; break;
         default: return false;
         }

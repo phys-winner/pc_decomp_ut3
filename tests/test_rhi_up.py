@@ -11,7 +11,7 @@ def _sl5_root():
             return cand
     raise SystemExit('generated tree not found')
 _SL5 = _sl5_root()
-host = ROOT / "android/host"
+host = Path(os.environ.get("RHI_UP_HOST", ROOT / "android/host"))
 
 
 def function(text, signature):
@@ -58,12 +58,14 @@ assert "eax + 0x130" in function(lifted, "void sub_015973B0(")
 assert "edx + 0x13c" in function(lifted, "void sub_01597550(").lower()
 assert "MEM32(esi + 0x70) = 0" in function(lifted, "void sub_015973B0(")
 assert "MEM32(esi + 0x70) = 0" in function(lifted, "void sub_01597550(")
+math = (ROOT / "android/runtime/instruction_math.h").read_text()
+source = source.replace("/* INSTRUCTION_MATH */", "".join(function(math, signature) for signature in
+    ("static inline uint64_t lift32_read(", "static inline int64_t lift32_signed(", "static inline uint64_t lift32_imul(")))
 source = source.replace("/* LIFTED_PENDING */", "\n".join(function(lifted, f"void sub_{va}(")
     for va in ("01597320", "015973B0", "01597440", "01597550")))
 up_impl = (host / "rhi_up.inc").read_text()
-if os.environ.get("M18_BEFORE"):
-    up_impl = (ROOT / 'build/relay-20261202/M18-merge/android/host/rhi_up.inc').read_text()
 if os.environ.get("M18_CASE"):
+
     span_function=function(up_impl,"static int rhi_up_guest_span(")
     up_impl=up_impl.replace(span_function,span_function.replace('{','{ ++span_checks;',1))
     source=source[:source.index('int main(void)')]+(ROOT/'tests/m18_up_regressions.inc').read_text()

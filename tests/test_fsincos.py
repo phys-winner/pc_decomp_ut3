@@ -27,17 +27,25 @@ class FsincosTest(unittest.TestCase):
         decoder.detail = True
         lifted = '\n'.join(CheckedLifter().lift_instruction(next(decoder.disasm(original, 0x1E01D674))))
         header = (ROOT/'android/runtime/recomp_types.h').read_text(encoding='utf-8')
-        push = touch_checks.TouchControlsTest._method(header, 'static inline void fp_push_impl(')
+        push = '\n'.join(touch_checks.TouchControlsTest._method(header, 'static inline void ' + name + '(')
+                         for name in ('fp_push_local_impl', 'fp_push_impl'))
+        math_header = (ROOT/'android/runtime/instruction_math.h').read_text(encoding='utf-8')
+        reduced = touch_checks.TouchControlsTest._method(math_header, 'static inline int lift32_trig_reduced(')
+        clear_c1 = touch_checks.TouchControlsTest._method(math_header, 'static inline void lift32_clear_c1(void) {')
         angles = (0.0, 1e-6, -1e-6, .01, -.01, math.pi/180, -math.pi/180,
                   math.pi/4, -math.pi/4, math.pi/2, math.pi, 2*math.pi, 10.0, -10.0)
         out = ROOT/'build/fsincos-test'
         out.mkdir(exist_ok=True)
         source = out/'check.c'
-        source.write_text('#include <assert.h>\n#include <math.h>\n#include <stdio.h>\n#include <stdint.h>\nint64_t g_st_i64[8];\n' + push + '\n' +
+        source.write_text('#include <assert.h>\n#include <math.h>\n#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n' +
+            'int64_t g_st_i64[8];\nuint16_t g_fpu_sw, g_fpu_tw;\nunsigned g_fpu_top_bias;\nint void_fpu_cmp;\n' +
+            reduced + '\n' + clear_c1 + '\n' + push + '\n' +
             '#define fp_push(v) fp_push_impl(_st,&_fp_top,(v))\nint main(void){\n' +
             'double angles[]={' + ','.join(repr(a) for a in angles) + '};\n' +
-            'for(unsigned i=0;i<sizeof angles/sizeof *angles;++i){double _st[8]={angles[i],9.125};int _fp_top=1;int _fpu_cmp=0;\n' +
-            lifted + '\nassert(_fp_top==2 && _st[2]==9.125);printf("%.17g %.17g\\n",_st[0],_st[1]);}\nreturn 0;}\n')
+            'for(unsigned i=0;i<sizeof angles/sizeof *angles;++i){double _st[8]={0};int _fp_top=0;int _fpu_cmp=0;\n'
+            # An empty register stack (FNINIT), filled the way lifted FLDs fill it.
+            'g_fpu_sw=0;g_fpu_tw=0xFFFF;g_fpu_top_bias=0;fp_push(9.125);fp_push(angles[i]);\n' +
+            lifted + '\nassert(_fp_top==3 && _st[2]==9.125);printf("%.17g %.17g\\n",_st[0],_st[1]);}\nreturn 0;}\n')
         env, linker = environment('x64')
         commands = ([str(CLANG), '/nologo','/O2','/std:c11','/clang:--target=x86_64-pc-windows-msvc',
                      '/c',str(source),'/Fo'+str(out/'check.obj')],

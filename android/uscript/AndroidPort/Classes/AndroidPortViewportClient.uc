@@ -1429,7 +1429,7 @@ function HandlePortStartupLogin()
     local OnlinePlayerInterface Player;
     local OnlineAccountInterface Account;
     local byte ControllerId;
-    local string LocalName;
+    local string LocalName, SavedName;
     if (PortStartupLoginHandled || UIController == None || UIController.SceneClient == None ||
         GamePlayers.Length == 0 || !class'UIInteraction'.static.IsMenuLevel())
         return;
@@ -1447,11 +1447,17 @@ function HandlePortStartupLogin()
     ControllerId = GamePlayers[0].ControllerId;
     if (class'UTUIFrontEnd_LoginScreen'.default.PlayerNames.Length > 0)
         LocalName = class'UTUIFrontEnd_LoginScreen'.default.PlayerNames[0];
+    SavedName = class'AndroidPortOnline'.default.OfflineProfileName;
+    if (LocalName == "")
+        LocalName = SavedName;
     if (Player.GetLoginStatus(ControllerId) == LS_NotLoggedIn && Player.Login(ControllerId, LocalName, "", true))
     {
         Menu = UTUIFrontEnd_MainMenu(UIController.SceneClient.GetActiveScene());
         if (Menu != None && Menu.IsInitialized())
             Menu.SetupButtonBar();
+        // "Play offline" with an empty name must return to this profile too. Login took the name only if its file exists.
+        if (SavedName != "" && Player.GetPlayerNickname(ControllerId) ~= SavedName)
+            ConsoleCommand("set OnlineSubsystemGameSpy LocalProfileName" @ SavedName);
     }
 }
 

@@ -1,6 +1,7 @@
 """Execute the pinned original UT3 caption/order instructions, without a UI or GPU."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -17,7 +18,7 @@ class NativeOptionWidgets(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         inputs = json.loads((ROOT / "config/inputs.json").read_text())
-        path = Path(inputs["source_root"]) / "Binaries/UT3.exe"
+        path = Path(os.environ.get("UT3_ORIGINAL_ROOT") or inputs["source_root"]) / "Binaries/UT3.exe"
         expected = next(row["sha256"] for row in inputs["modules"] if row["path"] == "Binaries/UT3.exe")
         assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
         cls.pe = pefile.PE(str(path), fast_load=True)
@@ -292,8 +293,8 @@ class NativeOptionWidgets(unittest.TestCase):
         values = ["touchSensitivity", "touchAltSensitivity", "touchScale", "uiScale", "touchOpacity",
                   "touchLeftHanded", "touchInvertY", "touchWasd", "touchGyroSensitivity",
                   "deviceVibration", "touchVisible", "touchStaticStick", "touchWeaponSwipe", "touchWeaponButtonSwipe",
-                  "touchWeaponTap", "weaponBarScale", "weaponWheelScale", "fsr1", "antialias"]
-        port = ["touchVehicleProfile", "touchGyro", "executionMode", "language", "fpsLimit"]
+                  "touchWeaponTap", "weaponBarScale", "weaponWheelScale", "antialias"]
+        port = ["touchVehicleProfile", "touchGyro", "executionMode", "language", "fpsLimit", "upscaler"]
         languages = sorted(path.name for path in (ROOT / "android/uscript/AndroidPort").glob("AndroidPortOptions*.ini"))
         self.assertEqual(languages, ["AndroidPortOptions-%s.ini" % code for code in
                                      ("CZE", "DEU", "ESN", "FRA", "HUN", "ITA", "POL", "RUS")] + ["AndroidPortOptions.ini"])

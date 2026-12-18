@@ -480,6 +480,7 @@ final class GameSettings {
         File runtimeGame = new File(engine.getParentFile(), "UTGame.ini");
         String current = runtimeGame.isFile() ? withoutPortOptions(read(runtimeGame)) :
             combine(read(game, "Engine/Config/BaseGame.ini"), read(game, "UTGame/Config/DefaultGame.ini"));
+        current = retireSignIn(current);
         if (!options.contains("OptionSet=AndroidPort") || !options.contains("<AndroidPort:"))
             throw new IOException("AndroidPort option definitions are missing");
         // Android's FPS setting owns frame pacing on both renderers.
@@ -488,6 +489,46 @@ final class GameSettings {
         current = section(current, "ControllerVibration UTUIDataProvider_MenuOption",
             Collections.singletonMap("bRemoveOnPC", "False"));
         write(runtimeGame, combine(combine(current, FORCE_FEEDBACK), options.replaceAll("(?m)^[\\t ]*\\r?\\n", "")));
+    }
+
+    /** Whether the last prepareNativeUi removed saved sign-in data. */
+    static boolean signInCleared;
+
+    private static final String SIGN_IN_SERVICE = "ut3.sk", ONLINE_SECTION = "AndroidPort.AndroidPortOnline";
+
+    /*
+     * The master server moved from OpenSpy to UT3.sk. Sign-in data saved for the old service must not be
+     * offered to the new one, so the original's three fields are removed once; SignInService marks the file.
+     * The first player name also selects the local profile SaveData/NAME.ue3profile of an offline start:
+     * it moves to a key of the port, or that player would come back to an empty profile.
+     */
+    static String retireSignIn(String text) {
+        signInCleared = false;
+        for (String line : ini(text).getOrDefault(ONLINE_SECTION.toLowerCase(Locale.ROOT), Collections.emptyList()))
+            if (key(line).equalsIgnoreCase("SignInService") && value(line).equalsIgnoreCase(SIGN_IN_SERVICE)) return text;
+        StringBuilder out = new StringBuilder();
+        boolean login = false;
+        String profile = null;
+        for (String line : text.split("\\r?\\n")) {
+            String trimmed = line.trim(), name = key(line);
+            if (trimmed.startsWith("[") && trimmed.endsWith("]"))
+                // The password is saved by native code under the class name alone.
+                login = trimmed.equalsIgnoreCase("[UTGame.UTUIFrontEnd_LoginScreen]") ||
+                    trimmed.equalsIgnoreCase("[UTUIFrontEnd_LoginScreen]");
+            else if (login && name.equalsIgnoreCase("PlayerNames")) {
+                if (profile == null) profile = value(line);
+                signInCleared = true;
+                continue;
+            } else if (login && (name.equalsIgnoreCase("bAutoLogin") || name.equalsIgnoreCase("LastPassword"))) {
+                signInCleared = true;
+                continue;
+            }
+            out.append(line).append("\r\n");
+        }
+        String result = section(out.toString(), ONLINE_SECTION,
+            Collections.singletonMap("SignInService", SIGN_IN_SERVICE));
+        return profile == null || profile.isEmpty() ? result :
+            section(result, ONLINE_SECTION, Collections.singletonMap("OfflineProfileName", profile));
     }
 
     /*

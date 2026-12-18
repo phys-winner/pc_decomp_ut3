@@ -21,7 +21,7 @@ static d3d_device device;
 static d3d_surface backbuffer,depth;
 static d3d_texture scene;
 static d3d_decl scene_decl;
-static d3d_shader kernels[3],original_shader,original_vs;
+static d3d_shader kernels[RHI_POSTFX_SHADERS],original_shader,original_vs;
 static d3d_texture legacy_textures[3];static d3d_surface legacy_surfaces[3];
 static int choices,allocations,frees,invalidations,lookups,fail_at=-1;
 static uint64_t counts[RHI_POSTFX_COUNTERS];
@@ -30,16 +30,16 @@ void rhi_constants_count_set(size_t a,size_t b) {(void)a;(void)b;}
 void rhi_constants_count_changed(size_t n) {(void)n;}
 void rhi_postfx_event(unsigned i,uint64_t n) {counts[i]+=n;}
 void rhi_postfx_counters(uint64_t out[RHI_POSTFX_COUNTERS]) {memcpy(out,counts,sizeof counts);}
-static char trace_line[512];
+static char trace_line[4096];
 void void_log(const char *fmt,...)
-{va_list ap;va_start(ap,fmt);vsnprintf(trace_line,sizeof trace_line,fmt,ap);va_end(ap);}
-d3d_shader *rhi_postfx_shader(unsigned i) {assert(i<3);return &kernels[i];}
+{va_list ap;va_start(ap,fmt);size_t n=strlen(trace_line);vsnprintf(trace_line+n,sizeof trace_line-n,fmt,ap);va_end(ap);}
+d3d_shader *rhi_postfx_shader(unsigned i) {assert(i<RHI_POSTFX_SHADERS && i!=3);return &kernels[i];}
 void *void_com_host(uint32_t guest)
 {
     ++lookups;
     for(unsigned i=0;i<3;++i){if(guest==0x2000+16*i)return &legacy_textures[i];
-        if(guest==0x1000+16*i)return &legacy_surfaces[i];
-        if(guest==0x3000+16*i)return &kernels[i];}
+        if(guest==0x1000+16*i)return &legacy_surfaces[i];}
+    for(unsigned i=0;i<RHI_POSTFX_SHADERS;++i)if(guest==0x3000+16*i)return &kernels[i];
     switch(guest){case 0x200:return &device;case 0x300:return &backbuffer;case 0x400:return &scene;
         case 0x500:return &scene_decl;case 0x600:return &depth;}
     return NULL;
@@ -64,14 +64,16 @@ void GL_APIENTRY glDeleteTextures(GLsizei n,const GLuint *t) {(void)n;(void)t;}
 static void rhi_gles_retire_state(void) {++invalidations;}
 #include "rhi_up.inc"
 /* PACK */
-static struct Issue {uint32_t w,h,shader,read,write,mask,alpha;int depth;} issues[16];static unsigned issued;
+static struct Issue {uint32_t w,h,shader,read,write,mask,alpha,filter;int depth;} issues[16];static unsigned issued;
+static float sunk[2];
 static int sink(d3d_device *d,const RhiUPRecord *up,uint32_t bytes)
 {
     const uint8_t *v;const void *ib;assert(rhi_up_decode(up,bytes,&v,&ib));
+    if(!issued && up->draw.num_vertices==4)memcpy(sunk,v+3*up->stride,8);
     unsigned shader=3;
-    for(unsigned i=0;i<3;++i)if(d->st.ps==&kernels[i])shader=i;
+    for(unsigned i=0;i<RHI_POSTFX_SHADERS;++i)if(d->st.ps==&kernels[i])shader=i;
     assert(issued<16);
-    issues[issued++]=(struct Issue){d->st.viewport[2],d->st.viewport[3],shader,d->st.ss[0][11],d->st.rs[194],d->st.rs[168],d->st.rs[15],d->ds!=NULL};
+    issues[issued++]=(struct Issue){d->st.viewport[2],d->st.viewport[3],shader,d->st.ss[0][11],d->st.rs[194],d->st.rs[168],d->st.rs[15],d->st.ss[0][5],d->ds!=NULL};
     return (int)issued!=fail_at;
 }
 static int rhi_gles_draw_up_record(d3d_device *d,const RhiUPRecord *up,uint32_t bytes) {return sink(d,up,bytes);}
@@ -80,16 +82,17 @@ int rhi_vk_draw_up_record(d3d_device *d,const RhiUPRecord *up,uint32_t bytes) {r
 #include "rhi_postfx.inc"
 /* Legacy D3D driver model. GetDesc uses the documented 32-byte D3DSURFACE_DESC;
  * native recognition is not consulted to fabricate any returned value. */
-static struct {uint32_t device,scratch,texture[3],surface[3],shader[3],width,height,input_w,input_h;int busy,reported,frame_done;} postfx;
+static struct {uint32_t device,scratch,texture[3],surface[3],shader[RHI_POSTFX_SHADERS],width,height,input_w,input_h;int busy,reported,frame_done;} postfx;
 static d3d_state saved_state;static d3d_surface *saved_target,*saved_depth;
-enum {POSTFX_FSR1=1,POSTFX_FXAA=2};
+enum {POSTFX_FSR1=1,POSTFX_FXAA=2,POSTFX_SGSR1=4};
 static int postfx_enabled(void) {return choices;}
 static void fxrelease(uint32_t *p) {*p=0;}
 static int fxresources(uint32_t dev,uint32_t w,uint32_t h,uint32_t iw,uint32_t ih)
 {
     postfx.device=dev;postfx.width=w;postfx.height=h;postfx.input_w=iw;postfx.input_h=ih;
     postfx.scratch=4096;
-    for(unsigned i=0;i<3;++i){postfx.texture[i]=0x2000+16*i;postfx.surface[i]=0x1000+16*i;postfx.shader[i]=0x3000+16*i;}
+    for(unsigned i=0;i<3;++i){postfx.texture[i]=0x2000+16*i;postfx.surface[i]=0x1000+16*i;}
+    for(unsigned i=0;i<RHI_POSTFX_SHADERS;++i)postfx.shader[i]=0x3000+16*i;
     for(unsigned i=0;i<3;++i){legacy_textures[i].width=i==2?w:iw;legacy_textures[i].height=i==2?h:ih;
         legacy_surfaces[i].width=legacy_textures[i].width;legacy_surfaces[i].height=legacy_textures[i].height;}
     return 1;
@@ -120,12 +123,12 @@ static uint32_t fxcall(uint32_t object,unsigned slot,unsigned count,const uint32
         case 107:device.st.ps=&kernels[(a[0]-0x3000)/16];break;
         case 109:memcpy(device.st.ps_f[a[0]],GPTR(a[1]),a[2]*16);break;
         case 83:case 84:{
-            unsigned shader=3;for(unsigned i=0;i<3;++i)if(device.st.ps==&kernels[i])shader=i;
+            unsigned shader=3;for(unsigned i=0;i<RHI_POSTFX_SHADERS;++i)if(device.st.ps==&kernels[i])shader=i;
             const int indexed=slot==84;uint32_t count=indexed?a[2]:(a[0]==4?6:4),stride=a[indexed?7:3];
             uint32_t vb=count*stride,ib=indexed?(a[0]==4?6:4)*(a[5]==102?4:2):0;
             if(fault!=9)rhi_postfx_observe_enqueue(&device,a[0],a[indexed?3:1],count,stride,vb,ib,indexed&&a[5]==102,
                 GPTR(a[indexed?6:2]),indexed?GPTR(a[4]):NULL);
-            issues[issued++]=(struct Issue){device.st.viewport[2],device.st.viewport[3],shader,device.st.ss[0][11],device.st.rs[194],device.st.rs[168],device.st.rs[15],device.ds!=NULL};break;}
+            issues[issued++]=(struct Issue){device.st.viewport[2],device.st.viewport[3],shader,device.st.ss[0][11],device.st.rs[194],device.st.rs[168],device.st.rs[15],device.st.ss[0][5],device.ds!=NULL};break;}
         case 100:device.st.streams[0]=NULL;device.st.stream_offset[0]=device.st.stream_stride[0]=0;break;
         case 104:device.st.indices=NULL;break;
         default:assert(!"unexpected device slot");
@@ -230,7 +233,8 @@ int main(void)
 {
     const unsigned scales[]={25,33,50,67,75,99,100};
     for(int backend=0;backend<2;++backend)for(unsigned color=0;color<2;++color)
-    for(unsigned scale_index=0;scale_index<sizeof scales/sizeof *scales;++scale_index)for(choices=0;choices<4;++choices){
+    for(unsigned scale_index=0;scale_index<sizeof scales/sizeof *scales;++scale_index)for(choices=0;choices<7;++choices){
+        if(choices==5)continue; /* one upscaler at most */
         unsigned scale=scales[scale_index];
         d3d_vk_active=backend;setup(scale,color);rhi_postfx_release_targets(NULL);rhi_postfx_configure(1);
         d3d_state before=device.st;d3d_surface *target=device.rt[0];
@@ -239,12 +243,18 @@ int main(void)
         assert(lookups==before_lookups);
         if(!handled)sink(&device,&record.up,sizeof record);
         assert(handled==!!choices);assert(!memcmp(&before,&device.st,sizeof before));assert(device.rt[0]==target && device.ds==&depth);
-        unsigned expected=choices?1+!!(choices&2)+2*!!(choices&1):1;
+        unsigned expected=choices?1+!!(choices&2)+2*!!(choices&1)+!!(choices&4):1;
         assert(issued==expected);struct Issue native[4];memcpy(native,issues,issued*sizeof *issues);
         if(choices){
             assert(native[0].read==color && native[0].write==color && !native[0].depth);
             for(unsigned i=1;i<issued;++i)assert(!native[i].read && !native[i].write && !native[i].depth && !native[i].alpha && native[i].mask==15);
             assert(native[0].alpha==0 && native[0].mask==15);
+            /* Either upscaler takes the small scene and writes the whole output; SGSR1
+             * does it in one pass from the bilinear sample. */
+            assert((native[0].w==backbuffer.width)==(!(choices&5) || scale==100));
+            assert(native[issued-1].w==backbuffer.width && native[issued-1].h==backbuffer.height);
+            assert(native[issued-1].shader==((choices&4)?4u:(choices&1)?1u:2u));
+            for(unsigned i=1;i<issued;++i)assert(native[i].filter==(native[i].shader==4?2u:1u));
             int allocated=allocations;assert(!rhi_postfx_draw_record(&device,&record.up,sizeof record,rhi_postfx_choices()));assert(allocations==allocated);
             /* Subsequent HUD is submitted once, with original shaders/state. */
             scene.usage=0;assert(!rhi_postfx_draw_record(&device,&record.up,sizeof record,rhi_postfx_choices()));scene.usage=1;
@@ -280,7 +290,25 @@ int main(void)
     assert(void_postfx_draw(0x200,83,device_args,&device_result));
     assert(issued==4 && !memcmp(device_native,issues,sizeof device_native));
     assert(counts[RHI_POSTFX_MISMATCH]==device_mismatches);
+    assert(!rhi_postfx_plan(&device,&record.up,sizeof record,5,&device_plan)); /* both upscalers */
     /* Unknown shader families remain fail-closed despite the admitted xy mask. */
+    /* 60 % of 2784x1264 as the game draws it: 1670x758 texels on 2783x1263 pixels.
+     * The capture quad must reach the edges; a quad shorter than that is refused. */
+    for(int backend=0;backend<2;++backend)for(choices=1;choices<5;choices+=choices==1?1:2){
+        d3d_vk_active=backend;setup(60,1);rhi_postfx_release_targets(NULL);rhi_postfx_configure(1);
+        backbuffer.width=depth.width=scene.width=2784;backbuffer.height=depth.height=scene.height=1264;
+        device.st.viewport[2]=2784;device.st.viewport[3]=1264;
+        float l=-1.00035918f,t=1.00079119f,r=.998922467f,b=-.997626543f,u=.599856317f,v=.599683583f;
+        float cut[]={l,t,0,1,0,0,r,t,0,1,u,0,l,b,0,1,0,v,r,b,0,1,u,v};
+        memcpy(record.vertices,cut,sizeof cut);
+        assert(rhi_postfx_draw_record(&device,&record.up,sizeof record,choices));
+        assert(issues[0].w==(choices==2?2784u:1670u) && issues[0].h==(choices==2?1264u:758u));
+        assert(sunk[0]==1.f-1.f/2784 && sunk[1]==-1.f+1.f/1264);
+        assert(!memcmp(record.vertices,cut,sizeof cut));
+        rhi_fx.frame_done=0;r-=2*4.f/2784;cut[6]=cut[18]=r;memcpy(record.vertices,cut,sizeof cut);
+        assert(!rhi_postfx_draw_record(&device,&record.up,sizeof record,choices));
+    }
+    d3d_vk_active=0;
     setup(50,1);rhi_postfx_configure(1);RhiPostfxPlan unknown_plan;
     original_vs.bytecode=(uint8_t *)unknown_vs;original_vs.size=sizeof unknown_vs;
     assert(!rhi_postfx_plan(&device,&record.up,sizeof record,3,&unknown_plan));
@@ -362,5 +390,5 @@ int main(void)
     rhi_postfx_legacy_begin(0x200,83,args,3,0);uint64_t old=counts[RHI_POSTFX_MISMATCH];rhi_postfx_legacy_end(1);assert(counts[RHI_POSTFX_MISMATCH]==old+1);
     rhi_postfx_configure(1);rhi_postfx_reset(0x200);assert(queued);drain();assert(!rhi_fx.texture[0]);
     assert(allocations==frees && counts[RHI_POSTFX_EXPECTED]==1);
-    puts("PASS PFX1/RH18: device 1080x540->2160x1080 composite, TEXCOORD.xy, GLES/Vulkan, off/AA/FSR/both, mode-2 parity and trace");
+    puts("PASS PFX1/RH18: device 1080x540->2160x1080 composite, TEXCOORD.xy, GLES/Vulkan, off/AA/FSR/SGSR/combined, mode-2 parity and trace");
 }

@@ -78,6 +78,8 @@ static struct {
     net_answer answers[NET_ANSWERS];
     int answer_count;
 } sockets[NET_SOCKETS];
+/* The latest datagram of each socket (void_network_keep_alive). */
+static struct { struct sockaddr_in to; uint8_t data[1400]; uint32_t size, sent, heard; uint64_t at_ms; } alive[NET_SOCKETS];
 static pthread_mutex_t net_lock = PTHREAD_MUTEX_INITIALIZER;
 static int net_started;
 
@@ -158,6 +160,7 @@ static uint32_t socket_new(int fd, int type)
         memset(sockets[i].peers, 0, sizeof sockets[i].peers);
         sockets[i].swept_ms = 0;
         sockets[i].answer_count = 0;
+        memset(&alive[i], 0, sizeof alive[i]);
         pthread_mutex_unlock(&net_lock);
         return NET_HANDLE_BASE + 4u * (uint32_t)i;
     }
@@ -319,6 +322,21 @@ static uint32_t make_hostent(const char *name, const uint32_t *addresses, int co
     return h;
 }
 
+/* userdata/master-address: an IPv4 literal that answers for the master server's name (openspy.c), to test a
+ * service that is down, silent or refuses a login without contacting the real one. Absent in normal use. */
+static int master_address(const char *name, struct in_addr *address)
+{
+    if (strcasecmp(name, "ut3.sk")) return 0;
+    char path[1200], text[32] = "";
+    snprintf(path, sizeof path, "%s/master-address", void_data_dir());
+    FILE *file = fopen(path, "rb");
+    if (!file) return 0;
+    if (!fgets(text, sizeof text, file)) text[0] = 0;
+    fclose(file);
+    text[strcspn(text, "\r\n ")] = 0;
+    return inet_aton(text, address) != 0;
+}
+
 static uint32_t resolve(const char *name)
 {
     if (!name) { void_set_last_error(WSA_EFAULT); return 0; }
@@ -332,7 +350,7 @@ static uint32_t resolve(const char *name)
     } else if (!strcasecmp(name, "localhost")) {
         addresses[0] = htonl(INADDR_LOOPBACK);
         count = 1;
-    } else if (inet_aton(name, &literal)) {
+    } else if (inet_aton(name, &literal) || master_address(name, &literal)) {
         addresses[0] = literal.s_addr;
         count = 1;
     } else {
@@ -348,6 +366,10 @@ static uint32_t resolve(const char *name)
         if (result) VLOG("[network] gethostbyname(%s): %s", name, gai_strerror(result));
     }
     if (!count) { void_set_last_error(WSA_HOST_NOT_FOUND); return 0; }
+    if (!strcasecmp(name, "ut3.sk")) {
+        struct in_addr first = { addresses[0] };
+        void_log("[network] master server %s is %s", name, inet_ntoa(first));
+    }
     return make_hostent(name[0] ? name : own, addresses, count);
 }
 
@@ -1005,6 +1027,66 @@ static void trace_packet(int slot, uint32_t s, const char *what, const struct so
     }
 }
 
+/* A client that loads a map for minutes (a custom map's shaders) sends nothing meanwhile, and the
+ * server drops it after InitialConnectTimeout (200 s; UNetConnection::Tick 00F24F30). The server
+ * takes the time of any datagram of the connection before it looks at the packet number
+ * (UNetConnection::ReceivedPacket 00F248F0: LastReceiveTime, then out of order is only counted), so
+ * during a blocking load the last datagram is sent again every few seconds, as a network that
+ * duplicates packets would. Only for a socket whose peer has answered from that same address. With the
+ * map already on the device the whole handshake before the load is only a few datagrams each way, so
+ * the count stays low and the other short talks, GameSpy queries and NAT probes, go by their magic. */
+#define ALIVE_EVERY_MS 4000u
+#define ALIVE_TALK 2u
+
+static int alive_other(const uint8_t *data, uint32_t size)
+{
+    static const uint8_t nat[6] = {0xFD, 0xFC, 0x1E, 0x66, 0x6A, 0xB2};
+    return (size >= 7 && data[0] == 0xFE && data[1] == 0xFD) || (size >= 8 && !memcmp(data, nat, sizeof nat));
+}
+
+static void alive_sent(int slot, const struct sockaddr_in *to, const void *data, uint32_t size)
+{
+    if (!size || size > sizeof alive[slot].data || is_broadcast(to->sin_addr.s_addr) ||
+        ut3_beacon((const uint8_t *)data, size, 'Q') || ut3_beacon((const uint8_t *)data, size, 'R') || alive_other(data, size)) return;
+    pthread_mutex_lock(&net_lock);
+    if (alive[slot].to.sin_addr.s_addr != to->sin_addr.s_addr || alive[slot].to.sin_port != to->sin_port)
+        alive[slot].sent = alive[slot].heard = 0;
+    alive[slot].to = *to;
+    memcpy(alive[slot].data, data, size);
+    alive[slot].size = size;
+    ++alive[slot].sent;
+    alive[slot].at_ms = void_monotonic_ns() / 1000000u;
+    pthread_mutex_unlock(&net_lock);
+}
+
+static void alive_heard(int slot, const struct sockaddr_in *from)
+{
+    if (alive[slot].to.sin_addr.s_addr == from->sin_addr.s_addr && alive[slot].to.sin_port == from->sin_port) ++alive[slot].heard;
+}
+
+/* The game's thread, from the waits of a blocking load (loading.c). */
+void void_network_keep_alive(void)
+{
+    static uint64_t looked_ms;
+    uint64_t now = void_monotonic_ns() / 1000000u;
+    if (now - looked_ms < 500) return;
+    looked_ms = now;
+    for (int i = 0; i < NET_SOCKETS; ++i) {
+        pthread_mutex_lock(&net_lock);
+        /* A conversation of both sides; one that went quiet a minute before the load is over. */
+        if (sockets[i].used && sockets[i].type == 2 && alive[i].sent >= ALIVE_TALK && alive[i].heard >= ALIVE_TALK &&
+            now - alive[i].at_ms >= ALIVE_EVERY_MS && now - alive[i].at_ms < 60000) {
+            static unsigned logged;
+            ssize_t sent = sendto(sockets[i].fd, alive[i].data, alive[i].size, MSG_DONTWAIT | MSG_NOSIGNAL,
+                (struct sockaddr *)&alive[i].to, sizeof alive[i].to);
+            alive[i].at_ms = now;
+            if (logged++ < 3) void_log("[network] long load: the last datagram (%u bytes) sent again to keep the connection (%u sent, %u heard before)%s",
+                alive[i].size, alive[i].sent, alive[i].heard, sent < 0 ? " (failed)" : "");
+        }
+        pthread_mutex_unlock(&net_lock);
+    }
+}
+
 static uint32_t do_send(uint32_t s, uint32_t buffer, uint32_t size, uint32_t flags, uint32_t to, uint32_t tolen)
 {
     int slot, fd = socket_fd(s, &slot);
@@ -1035,6 +1117,7 @@ static uint32_t do_send(uint32_t s, uint32_t buffer, uint32_t size, uint32_t fla
         if (blocking) void_blocking_end();
     }
     trace_packet(slot, s, "sendto", to ? &in : NULL, (const uint8_t *)GPTR(buffer), sent);
+    if (sent >= 0 && to && !answered && slot >= 0 && sockets[slot].type == 2) alive_sent(slot, &in, GPTR(buffer), size);
     if (sent >= 0 && to && !answered && slot >= 0 && sockets[slot].type == 2) ut3_beacon_note(1, &in, (const uint8_t *)GPTR(buffer), sent);
     if (sent >= 0 && to && !answered && is_broadcast(in.sin_addr.s_addr)) echo_broadcast(slot, fd, GPTR(buffer), size, host_flags, in.sin_port);
     if (sent < 0) {
@@ -1077,6 +1160,7 @@ static uint32_t do_recv(uint32_t s, uint32_t buffer, uint32_t size, uint32_t fla
         }
         return fail(wsa_error(error));
     }
+    if (datagram && length >= sizeof in) alive_heard(slot, &in);
     /* A repeated answer to this socket's query (ut3_answer_seen): the next datagram instead. */
     if (datagram && !blocking && !(flags & 2u) && length >= sizeof in && got >= 16 && (uint32_t)got <= size &&
         ut3_beacon((const uint8_t *)GPTR(buffer), got, 'R') && ut3_answer_seen(slot, &in, (const uint8_t *)GPTR(buffer)))

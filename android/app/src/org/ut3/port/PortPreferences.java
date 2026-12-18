@@ -65,7 +65,7 @@ final class PortPreferences {
     private static boolean layoutKey(String name) {
         String field = key(name);
         return field.startsWith("touchx") || field.startsWith("touchy") || field.startsWith("touchsize") ||
-            field.startsWith("touchhidden") || field.equals("touchinputpromptdisabled") || field.equals("lastlayoutrevision") ||
+            field.startsWith("touchhidden") || field.startsWith("touchbuttonopacity") || field.equals("touchinputpromptdisabled") || field.equals("lastlayoutrevision") ||
             field.equals("touchhints") || field.equals("touchinterfacedefault");
     }
     synchronized void put(String name, Object value) {

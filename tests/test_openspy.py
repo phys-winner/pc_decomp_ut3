@@ -1,6 +1,7 @@
 """Execute the production service patches against the pinned Steam PE image."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import unittest
@@ -16,7 +17,7 @@ class OpenSpyTest(unittest.TestCase):
         out = ROOT / 'build/openspy-tests'
         out.mkdir(parents=True, exist_ok=True)
         config = json.loads((ROOT / 'config/inputs.json').read_text())
-        original = Path(config['source_root']) / 'Binaries/UT3.exe'
+        original = Path(os.environ.get('UT3_ORIGINAL_ROOT', config['source_root'])) / 'Binaries/UT3.exe'
         expected = next(x['sha256'] for x in config['modules'] if x['path'] == 'Binaries/UT3.exe')
         self.assertEqual(hashlib.sha256(original.read_bytes()).hexdigest(), expected)
         pe = pefile.PE(str(original), fast_load=True)
@@ -53,6 +54,7 @@ int main(int argc,char **argv){
     for(unsigned i=0;i<count;i++){
         const openspy_patch *p=patches+i;
         assert(!strcmp((char *)GPTR(p->address),p->before));
+        assert(!strstr(p->after,"openspy")&&!strstr(p->after,"gamespy"));
         /* Longer endpoint names must consume padding, never the next string. */
         for(size_t j=strlen(p->before)+1;j<strlen(p->after)+1;j++)assert(MEM8(p->address+j)==0);
     }
@@ -73,7 +75,7 @@ int main(int argc,char **argv){
     if(!setjmp(trap)){void_openspy_md5();assert(!"bad source accepted");}
     MEM32(g_esp+4)=0x2300100;MEM32(g_esp+8)=0x23FFFF0;
     if(!setjmp(trap)){void_openspy_md5();assert(!"bad destination accepted");}
-    free(memory);puts("PASS production OpenSpy: 14 Steam-image patches/padding, fail-before-write validation, protection restoration, lowercase MD5/cdecl/alias/buffer bounds");return 0;
+    free(memory);puts("PASS production master server: 14 Steam-image patches/padding, fail-before-write validation, protection restoration, lowercase MD5/cdecl/alias/buffer bounds");return 0;
 }
 ''', encoding='utf-8')
         env, linker = environment('x64')

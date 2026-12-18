@@ -58,6 +58,7 @@ function PrepareSelections()
     SetCurrentValueIndex('touchGyro', Settings.GyroMode());
     SetCurrentValueIndex('touchVehicleProfile', Clamp(Settings.touchVehicleProfile, 0, 4));
     SetCurrentValueIndex('executionMode', Settings.executionMode == 1 ? 1 : 0);
+    SetCurrentValueIndex('upscaler', Settings.sgsr1 ? 2 : (Settings.fsr1 ? 1 : 0));
 }
 
 function FieldFps()
@@ -108,6 +109,10 @@ function CommitCollection(name Field)
     case 'executionMode':
         if (Index > 1) return;
         Settings.executionMode = Index; break;
+    case 'upscaler':
+        if (Index > 2) return;
+        Settings.fsr1 = Index == 1;
+        Settings.sgsr1 = Index == 2; break;
     default: return;
     }
     Settings.SaveConfig();
@@ -134,4 +139,5 @@ defaultproperties
     StringData(2)=(Tag="touchGyro",Strings=("Off","Sniper mode","While firing","Always","Firing or aiming"),DefaultValueIndex=0)
     StringData(3)=(Tag="touchVehicleProfile",Strings=("On foot","Ground vehicle / walker","Aircraft","Hoverboard","Turret"),DefaultValueIndex=0)
     StringData(4)=(Tag="executionMode",Strings=("Optimal (ARM64)","Exact (x86)"),DefaultValueIndex=0)
+    StringData(5)=(Tag="upscaler",Strings=("Off","AMD FSR 1","Snapdragon GSR 1"),DefaultValueIndex=0)
 }

@@ -56,8 +56,12 @@ final class GameControls extends View implements SensorEventListener {
         controlR=new float[TouchLayout.COUNT],customX=new float[TouchLayout.COUNT],customY=new float[TouchLayout.COUNT],
         customSize=new float[TouchLayout.COUNT];
     private final boolean[] hidden=new boolean[TouchLayout.COUNT];
+    /** Percent of the common opacity; 100, the default, is not stored. A control at 0 still responds. */
+    private final int[] buttonOpacity=new int[TouchLayout.COUNT];
+    { java.util.Arrays.fill(buttonOpacity,100); }
     private float[] savedX,savedY,savedSize;
     private boolean[] savedHidden;
+    private int[] savedOpacity;
     private final boolean[] shown=new boolean[TouchLayout.COUNT];
     private final ArrayList<float[]> occupied=new ArrayList<>(),reserved=new ArrayList<>();
     /** Utility controls under a finger, acting on release over the button, and their pointer ids. */
@@ -227,6 +231,7 @@ final class GameControls extends View implements SensorEventListener {
                 if(x>=0&&x<=1&&y>=0&&y<=1){customX[i]=x;customY[i]=y;}
                 customSize[i]=p.getFloat("touchSize"+TouchLayout.NAMES[i],Float.NaN);
                 hidden[i]=p.getBoolean("touchHidden"+TouchLayout.NAMES[i],false);
+                buttonOpacity[i]=Math.max(0,Math.min(100,p.getInt("touchButtonOpacity"+TouchLayout.NAMES[i],100)));
             }
         }
         input.configure(60*scale*dp,sensitivity*10/dp,
@@ -355,7 +360,7 @@ final class GameControls extends View implements SensorEventListener {
     }
     void editLayout() {
         release(); editing=true;layoutDirty=true;
-        savedX=customX.clone();savedY=customY.clone();savedSize=customSize.clone();savedHidden=hidden.clone();
+        savedX=customX.clone();savedY=customY.clone();savedSize=customSize.clone();savedHidden=hidden.clone();savedOpacity=buttonOpacity.clone();
         editControl=TouchLayout.FIRE;
         activity().showLayoutEditor(this);
         invalidate();
@@ -379,6 +384,7 @@ final class GameControls extends View implements SensorEventListener {
                 p.put("touchY"+TouchLayout.NAMES[i],custom?Float.toString(customY[i]):"");
                 p.put("touchSize"+TouchLayout.NAMES[i],Float.isFinite(customSize[i])?Float.toString(customSize[i]):"");
                 p.put("touchHidden"+TouchLayout.NAMES[i],hidden[i]);
+                p.put("touchButtonOpacity"+TouchLayout.NAMES[i],buttonOpacity[i]==100?"":Integer.toString(buttonOpacity[i]));
             }
             activity().savePortSettings(null);
         }
@@ -388,6 +394,8 @@ final class GameControls extends View implements SensorEventListener {
     int editSelection() { return editControl; }
     float editSize() { return buttonSize(editControl)/dp; }
     boolean editHidden() { return editControl>=0&&hidden[editControl]; }
+    int editOpacity() { return editControl>=0?buttonOpacity[editControl]:100; }
+    void editOpacity(int percent) { if(editControl>=0)buttonOpacity[editControl]=Math.max(0,Math.min(100,percent));invalidate(); }
     void editSelect(int control) { editControl=control;invalidate(); }
     void editSize(float diameter) {
         if(editControl<0)return;
@@ -399,12 +407,14 @@ final class GameControls extends View implements SensorEventListener {
     void resetEditedLayout() {
         java.util.Arrays.fill(customX,Float.NaN);java.util.Arrays.fill(customY,Float.NaN);
         java.util.Arrays.fill(customSize,Float.NaN);java.util.Arrays.fill(hidden,false);
+        java.util.Arrays.fill(buttonOpacity,100);
         layoutDirty=true;invalidate();
     }
     void endLayoutEditor(boolean save) {
         if(save){finishEditing();return;}
         System.arraycopy(savedX,0,customX,0,customX.length);System.arraycopy(savedY,0,customY,0,customY.length);
         System.arraycopy(savedSize,0,customSize,0,customSize.length);System.arraycopy(savedHidden,0,hidden,0,hidden.length);
+        System.arraycopy(savedOpacity,0,buttonOpacity,0,buttonOpacity.length);
         release();editing=false;layoutDirty=true;activity().closeLayoutEditor();invalidate();
     }
     private float buttonSize(int control) {
@@ -442,6 +452,7 @@ final class GameControls extends View implements SensorEventListener {
     }
     @Override public void onWindowFocusChanged(boolean value) {
         super.onWindowFocusChanged(value); focused=value;
+        if(!value)mouseRelease();
         if(!value) { windowFocusLost();stopRumble(); } else updateGyro();
     }
     @Override protected void onDetachedFromWindow() {
@@ -464,6 +475,7 @@ final class GameControls extends View implements SensorEventListener {
             removeCallbacks(hintCheck);
             if(playing&&!editing)postDelayed(hintCheck,1500);
         }
+        if(mouseCaptured&&!mouseWanted())mouseRelease();
     }
     /** Weapon bar and vehicle details, which change without a new input context. */
     private void readDetails() {
@@ -667,24 +679,28 @@ final class GameControls extends View implements SensorEventListener {
         if((a==MORE||a==SEATS)&&pieOpen&&pieSource==control)return true;
         return editing&&control==editControl;
     }
+    private static int scaleAlpha(int color,int percent) { return ((color>>>24)*percent/100)<<24|color&0xFFFFFF; }
     private void drawControl(Canvas canvas,int c) {
         float x=controlX[c],y=controlY[c],r=controlR[c];
+        /* The editor shows the chosen opacity, but never loses sight of a control. */
+        int percent=editing?Math.max(20,buttonOpacity[c]):buttonOpacity[c];
+        if(percent==0)return;
         boolean active=pressed(c);
         float level=editing&&hidden[c]?.25f:active||editing?Math.max(.82f,opacity):opacity;
         paint.setStyle(Paint.Style.FILL);
         if(active) {
-            paint.setColor(0x55000000|(ACCENT&0xFFFFFF));
+            paint.setColor(scaleAlpha(0x55000000|(ACCENT&0xFFFFFF),percent));
             canvas.drawCircle(x,y,r+3*dp,paint);
         }
-        paint.setColor(((int)(255*level)<<24)|TouchIcons.BUTTON_RGB);canvas.drawCircle(x,y,r,paint);
+        paint.setColor(scaleAlpha(((int)(255*level)<<24)|TouchIcons.BUTTON_RGB,percent));canvas.drawCircle(x,y,r,paint);
         paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth((active?2.4f:1.2f)*dp);
-        paint.setColor(active?ACCENT:((int)(110*level)<<24)|0xFFFFFF);
+        paint.setColor(scaleAlpha(active?ACCENT:((int)(110*level)<<24)|0xFFFFFF,percent));
         canvas.drawCircle(x,y,r-paint.getStrokeWidth()*.5f,paint);
-        int ink=active?ACCENT:((int)(255*Math.min(1,.35f+level))<<24)|0xFFFFFF;
+        int ink=scaleAlpha(active?ACCENT:((int)(255*Math.min(1,.35f+level))<<24)|0xFFFFFF,percent);
         if(c==TouchLayout.STICK)canvas.drawCircle(x,y,r*.35f,paint);
         else TouchIcons.draw(canvas,paint,icon(c),x,y,Math.min(34*dp,r*1.05f),ink);
         if(c==TouchLayout.SCORES&&input.latched(TouchInput.SCORES)) {
-            paint.setStyle(Paint.Style.FILL);paint.setColor(ACCENT);canvas.drawCircle(x+r*.7f,y-r*.7f,3.5f*dp,paint);
+            paint.setStyle(Paint.Style.FILL);paint.setColor(scaleAlpha(ACCENT,percent));canvas.drawCircle(x+r*.7f,y-r*.7f,3.5f*dp,paint);
         }
         if(editing)drawText(canvas,editLabel(c),x,y+r+11*dp,11*dp,Math.max(2*r+24*dp,80*dp),0xFFFFFFFF);
     }
@@ -698,10 +714,11 @@ final class GameControls extends View implements SensorEventListener {
         float ay=moving?input.anchorY():anchor[1];
         float alpha=moving?Math.max(.45f,opacity):opacity*.22f;
         paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(2*dp);
-        paint.setColor(((int)(150*alpha)<<24)|0xFFFFFF);
+        int percent=buttonOpacity[TouchLayout.STICK];
+        paint.setColor(scaleAlpha(((int)(150*alpha)<<24)|0xFFFFFF,percent));
         canvas.drawCircle(ax,ay,radius,paint);
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(((int)(140*alpha)<<24)|0xFFFFFF);
+        paint.setColor(scaleAlpha(((int)(140*alpha)<<24)|0xFFFFFF,percent));
         canvas.drawCircle(ax+input.moveX()*radius*.7f,ay-input.moveY()*radius*.7f,knob,paint);
     }
     /** The W/A/S/D cross; the keys of the current direction are lit. */
@@ -711,16 +728,17 @@ final class GameControls extends View implements SensorEventListener {
         String[] keys={"W","A","S","D"};
         float[][] cells={{0,-1},{-1,0},{0,1},{1,0}};
         boolean[] lit={my>.3f,mx<-.3f,my<-.3f,mx>.3f};
+        int percent=buttonOpacity[TouchLayout.STICK];
         for(int i=0;i<4;++i) {
             float x=dpadX+cells[i][0]*c,y=dpadY+cells[i][1]*c;
             float level=lit[i]?Math.max(.82f,opacity):opacity;
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(lit[i]?0x55000000|(ACCENT&0xFFFFFF):((int)(255*level)<<24)|TouchIcons.BUTTON_RGB);
+            paint.setColor(scaleAlpha(lit[i]?0x55000000|(ACCENT&0xFFFFFF):((int)(255*level)<<24)|TouchIcons.BUTTON_RGB,percent));
             canvas.drawRoundRect(x-h,y-h,x+h,y+h,c*.18f,c*.18f,paint);
             paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth((lit[i]?2.4f:1.2f)*dp);
-            paint.setColor(lit[i]?ACCENT:((int)(110*level)<<24)|0xFFFFFF);
+            paint.setColor(scaleAlpha(lit[i]?ACCENT:((int)(110*level)<<24)|0xFFFFFF,percent));
             canvas.drawRoundRect(x-h,y-h,x+h,y+h,c*.18f,c*.18f,paint);
-            drawText(canvas,keys[i],x,y,Math.min(22*dp,c*.42f),c*.8f,lit[i]?ACCENT:((int)(255*Math.min(1,.35f+level))<<24)|0xFFFFFF);
+            drawText(canvas,keys[i],x,y,Math.min(22*dp,c*.42f),c*.8f,scaleAlpha(lit[i]?ACCENT:((int)(255*Math.min(1,.35f+level))<<24)|0xFFFFFF,percent));
         }
     }
     private boolean inDpad(float x,float y) {
@@ -748,9 +766,83 @@ final class GameControls extends View implements SensorEventListener {
         drawText(canvas,hintText,cx,cy,14*dp,widthLimit,0xFFFFFFFF);
     }
 
+    // ---------------------------------------------------------------- mouse
+    /* During play a mouse aims as on the PC: Android hides its pointer and reports bare movement. The
+       first movement captures it, so a mouse attached later needs nothing else. Menus and the layout
+       editor keep Android's pointer, whose click is a tap. */
+    private static final int[] MOUSE_BUTTONS={MotionEvent.BUTTON_PRIMARY,MotionEvent.BUTTON_SECONDARY,
+        MotionEvent.BUTTON_TERTIARY,MotionEvent.BUTTON_BACK,MotionEvent.BUTTON_FORWARD};
+    private boolean mouseCaptured;
+    private int mouseHeld,trackpadId=-1;
+    private float mouseX,mouseY,mouseWheel,trackpadX,trackpadY;
+    private boolean mouseWanted() {
+        return playing&&focused&&!editing&&(cursorContext&3)==2;
+    }
+    private void mouseCapture() {
+        if(mouseCaptured)return;
+        if(!isFocused())requestFocus(); // captured events go to the focused view
+        requestPointerCapture();
+    }
+    private void mouseRelease() {
+        if(mouseHeld!=0)GameActivity.nativeMouse(0,0,0,mouseHeld,0);
+        mouseHeld=0;mouseX=mouseY=mouseWheel=0;trackpadId=-1;
+        if(mouseCaptured){mouseCaptured=false;releasePointerCapture();}
+    }
+    @Override public void onPointerCaptureChange(boolean captured) {
+        super.onPointerCaptureChange(captured);
+        android.util.Log.i("UT3",captured?"mouse captured for play":"mouse released");
+        if(captured&&mouseWanted())mouseCaptured=true;
+        else if(captured)releasePointerCapture();
+        else {mouseCaptured=false;mouseRelease();}
+    }
+    @Override public boolean onCapturedPointerEvent(MotionEvent event) {
+        if(!mouseCaptured)return true;
+        int action=event.getActionMasked();
+        if(event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            // A captured touchpad reports finger positions; only one finger moves the view.
+            boolean same=event.getPointerCount()==1&&trackpadId==event.getPointerId(0)&&action==MotionEvent.ACTION_MOVE;
+            if(same){mouseX+=event.getX()-trackpadX;mouseY+=event.getY()-trackpadY;}
+            trackpadId=action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL||event.getPointerCount()!=1?-1:event.getPointerId(0);
+            trackpadX=event.getX();trackpadY=event.getY();
+        } else if(action==MotionEvent.ACTION_MOVE||action==MotionEvent.ACTION_HOVER_MOVE) {
+            for(int i=0;i<event.getHistorySize();++i){mouseX+=event.getHistoricalX(i);mouseY+=event.getHistoricalY(i);}
+            mouseX+=event.getX();mouseY+=event.getY();
+        }
+        mouseSubmit(event);
+        return true;
+    }
+    /** Sends whole counts; the fraction stays for the next event. */
+    private void mouseSubmit(MotionEvent event) {
+        if(event.getActionMasked()==MotionEvent.ACTION_SCROLL)mouseWheel+=event.getAxisValue(MotionEvent.AXIS_VSCROLL)*120;
+        int held=0,dx=(int)mouseX,dy=(int)mouseY,wheel=(int)mouseWheel;
+        for(int i=0;i<MOUSE_BUTTONS.length;++i)if((event.getButtonState()&MOUSE_BUTTONS[i])!=0)held|=1<<i;
+        int changed=held^mouseHeld;
+        mouseX-=dx;mouseY-=dy;mouseWheel-=wheel;mouseHeld=held;
+        if(dx!=0||dy!=0||wheel!=0||changed!=0)GameActivity.nativeMouse(dx,dy,wheel,changed,held);
+    }
+    /** A mouse that is not captured yet: play captures it, a menu's cursor follows it. */
+    boolean mouseMotion(MotionEvent event) {
+        if(!event.isFromSource(InputDevice.SOURCE_MOUSE))return false;
+        syncContext();
+        if(mouseWanted()){mouseCapture();return true;}
+        if(editing||(cursorContext&3)!=3||movieTouch)return false;
+        if(event.getActionMasked()==MotionEvent.ACTION_HOVER_MOVE)uiPointer(event.getX(),event.getY());
+        else if(event.getActionMasked()==MotionEvent.ACTION_SCROLL) {
+            mouseWheel+=event.getAxisValue(MotionEvent.AXIS_VSCROLL)*120;
+            int wheel=(int)mouseWheel;mouseWheel-=wheel;
+            if(wheel!=0)GameActivity.nativeMouse(0,0,wheel,0,0);
+        } else return false;
+        return true;
+    }
+    /** Android turns the side buttons into Back and Forward keys as well; during play they are buttons only. */
+    boolean mouseKey(KeyEvent event) {
+        return mouseCaptured&&(event.isFromSource(InputDevice.SOURCE_MOUSE)||event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE));
+    }
+
     // ---------------------------------------------------------------- touch
     @Override public boolean onTouchEvent(MotionEvent event) {
         syncContext();
+        if(event.isFromSource(InputDevice.SOURCE_MOUSE)&&mouseWanted()){mouseCapture();return true;}
         int action=event.getActionMasked(),index=event.getActionIndex();
         if(action==MotionEvent.ACTION_CANCEL) { movieTouch=false;releaseInput();return true; }
         // A tap skips the movie the engine shows. Over a menu the whole gesture is the movie's, as the

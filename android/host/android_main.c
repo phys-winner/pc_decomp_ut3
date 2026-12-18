@@ -10,6 +10,7 @@
 #endif
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <dirent.h>
 #include <errno.h>
 #include <dlfcn.h>
 #include <jni.h>
@@ -493,9 +494,70 @@ static int skip_intro(void)
     return !value || !*value || (strcmp(value, "0") && strcmp(value, "false"));
 }
 
+/* Compiled programs are hundreds of small files, one read per program while a map loads. On shared
+ * storage (userdata since 0.6) an open alone costs about 1 ms, so they live in the app's own folder. */
+static char shader_cache_dir[1100];
+
+/* 1 when the file is in `to` afterwards. A copy cut short stays a .part, which is not used. */
+static int move_cache_file(const char *from, const char *to)
+{
+    if (access(to, F_OK)) {
+        char part[1300], buffer[65536];
+        if (snprintf(part, sizeof part, "%s.part", to) >= (int)sizeof part) return 0;
+        FILE *in = fopen(from, "rb"), *out = in ? fopen(part, "wb") : NULL;
+        size_t count;
+        int ok = in && out;
+        while (ok && (count = fread(buffer, 1, sizeof buffer, in)) > 0) ok = fwrite(buffer, 1, count, out) == count;
+        if (in && ferror(in)) ok = 0;
+        if (in) fclose(in);
+        if (out && fclose(out)) ok = 0;
+        if (!ok || rename(part, to)) { if (out) unlink(part); return 0; }
+    }
+    unlink(from);
+    return 1;
+}
+
+/* Moves what earlier versions left in userdata/ShaderCache. `deadline` bounds the one start that
+ * does it; the next start takes the rest. */
+static int move_cache_folder(const char *from, const char *to, uint64_t deadline)
+{
+    int moved = 0;
+    DIR *d = opendir(from);
+    if (!d) return 0;
+    if (mkdir(to, 0700) == 0 || errno == EEXIST)
+        for (struct dirent *e; void_perf_now_ns() < deadline && (e = readdir(d)) != NULL;) {
+            char source[1200], target[1200];
+            struct stat st;
+            if (snprintf(source, sizeof source, "%s/%s", from, e->d_name) >= (int)sizeof source ||
+                snprintf(target, sizeof target, "%s/%s", to, e->d_name) >= (int)sizeof target ||
+                lstat(source, &st) || !S_ISREG(st.st_mode)) continue;
+            if (!move_cache_file(source, target)) break;
+            ++moved;
+        }
+    closedir(d);
+    rmdir(from);                           /* only when empty */
+    return moved;
+}
+
+static void move_shader_cache(void)
+{
+    char from[1100], programs_from[1120], programs_to[1120];
+    if (!shader_cache_dir[0]) return;
+    snprintf(from, sizeof from, "%s/ShaderCache", data_dir);
+    if (!strcmp(from, shader_cache_dir) || access(from, F_OK)) return;
+    uint64_t start = void_perf_now_ns(), deadline = start + 5000000000ull;
+    snprintf(programs_from, sizeof programs_from, "%s/programs", from);
+    snprintf(programs_to, sizeof programs_to, "%s/programs", shader_cache_dir);
+    int moved = move_cache_folder(programs_from, programs_to, deadline);
+    moved += move_cache_folder(from, shader_cache_dir, deadline + 1000000000ull);
+    void_log("[files] shader cache: moved %d file(s) to the app's storage in %.0f ms", moved,
+             (double)(void_perf_now_ns() - start) / 1e6);
+}
+
 static void *run_game(void *unused)
 {
     (void)unused;
+    move_shader_cache();
     int result = ut3_game_main(game_dir, data_dir, 0);
     ut3_adpf_thread_close();
     void_log("[ut3] Android game thread returned %d", result);
@@ -592,10 +654,11 @@ JNIEXPORT jint JNICALL Java_org_ut3_port_GameActivity_nativeStart(JNIEnv *env, j
     {
         /* GLES program binaries (d3d9_shader.c): without a cache folder every start compiled and
          * linked every material's program again, in the frame that first drew it. */
-        char cache[1100];
-        int count = snprintf(cache, sizeof cache, "%s/ShaderCache", data_dir);
-        if (count > 0 && count < (int)sizeof cache && (mkdir(cache, 0775) == 0 || errno == EEXIST))
-            void_files_set_cache(cache);
+        const char *own = getenv("UT3_CACHE_DIR");
+        int count = snprintf(shader_cache_dir, sizeof shader_cache_dir, "%s/ShaderCache", own && *own ? own : data_dir);
+        if (count > 0 && count < (int)sizeof shader_cache_dir && (mkdir(shader_cache_dir, 0775) == 0 || errno == EEXIST))
+            void_files_set_cache(shader_cache_dir);
+        else shader_cache_dir[0] = 0;
     }
     {
         /* A player's own DXVK options: userdata/dxvk.conf, in DXVK's dxvk.conf syntax. */
@@ -671,6 +734,17 @@ JNIEXPORT void JNICALL Java_org_ut3_port_GameActivity_nativeKey(JNIEnv *env, jcl
 {
     (void)env; (void)type;
     if (vk > 0 && vk < 256) void_input_key((uint32_t)vk, down);
+}
+
+/* A captured mouse: counts, wheel (120 per notch) and the buttons that changed (bit 0 left, 1 right,
+ * 2 middle, 3 and 4 side buttons), through the same path as the PC's own mouse. */
+JNIEXPORT void JNICALL Java_org_ut3_port_GameActivity_nativeMouse(JNIEnv *env, jclass type,
+    jint dx, jint dy, jint wheel, jint changed, jint held)
+{
+    (void)env; (void)type;
+    if (dx || dy) void_input_mouse_move(dx, dy);
+    for (int i = 0; i < 5; ++i) if (changed >> i & 1) void_input_mouse_button(i, held >> i & 1);
+    if (wheel) void_input_mouse_wheel(wheel);
 }
 
 JNIEXPORT void JNICALL Java_org_ut3_port_GameActivity_nativeButton(JNIEnv *env, jclass type, jboolean down)
