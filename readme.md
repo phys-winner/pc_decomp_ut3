@@ -510,6 +510,7 @@ render thread; `1` enables it. An optional `rt-cores` file selects `auto` (the d
 python -m unittest tests.test_pe_images        # PE images made from the Steam files equal the recompiled ones
 python tests/test_game_settings.py
 python tests/test_touch_controls.py
+python -m unittest tests.test_profile_mailbox # offline profile FString mailbox and port console-command audit
 python tests/test_native_settings.py          # original UE3 VM and SaveConfig
 python -m unittest tests.test_crash_report
 python tools/test_openal.py --run --serial DEVICE_SERIAL  # actual EAX and AAudio output

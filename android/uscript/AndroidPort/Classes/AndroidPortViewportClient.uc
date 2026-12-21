@@ -19,6 +19,10 @@ var transient int PortVehicleProfile;
 var transient int PortTextCommand, PortTextFlags, PortTextEpoch;
 var transient UIEditBox PortTextTarget;
 var transient string PortTextValue, PortTextInput;
+// Host swaps guest-owned FStrings; publishing the command last makes this a one-shot request.
+var transient Object PortProfileSubsystem;
+var transient string PortProfileName;
+var transient int PortProfileCommand;
 // Host mailbox: 1 opens Android settings, 2 hides controls, 3 shows them.
 // Script acknowledges receipt with zero; no config persistence is involved.
 var transient int PortMenuRequest;
@@ -1457,7 +1461,11 @@ function HandlePortStartupLogin()
             Menu.SetupButtonBar();
         // "Play offline" with an empty name must return to this profile too. Login took the name only if its file exists.
         if (SavedName != "" && Player.GetPlayerNickname(ControllerId) ~= SavedName)
-            ConsoleCommand("set OnlineSubsystemGameSpy LocalProfileName" @ SavedName);
+        {
+            PortProfileSubsystem = class'GameEngine'.static.GetOnlineSubsystem();
+            PortProfileName = SavedName;
+            PortProfileCommand = 1;
+        }
     }
 }
 

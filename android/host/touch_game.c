@@ -18,6 +18,7 @@ static struct {
     uint32_t mute_gamepad;
     /* PortOpenALRequest: the script counts refused attempts to switch OpenAL (AAudio / EAX) on. */
     uint32_t openal_request;
+    uint32_t profile_command;
     /* Optional publisher fields which never change the input context. */
     uint32_t weapon_slots,weapon_request,weapon_preview,vehicle_flags,steer,steer_reverse,steer_scale;
 } touch_metadata;
@@ -124,6 +125,73 @@ static int touch_editable(uint32_t object,uint32_t cls)
         mask && !(mask&(mask-1)) && touch_member(object,offset,&value) && !(value&mask);
 }
 
+static int touch_overlap(uint32_t a,uint32_t n,uint32_t b,uint32_t m)
+{
+    return n && m && (uint64_t)a+n>b && (uint64_t)b+m>a;
+}
+
+/* Guest TArray<TCHAR>: retain ownership, including a zero-length allocated array. */
+static int touch_profile_string(uint32_t address,uint32_t value[3])
+{
+    if((address&3) || address>UINT32_MAX-12 || !void_vm_readable(address,12) ||
+       !void_vm_writable(address,12))return 0;
+    memcpy(value,GPTR(address),12);
+    uint32_t data=value[0],count=value[1],capacity=value[2];
+    if(count>capacity || capacity>65536)return 0;
+    if(!capacity)return !data && !count;
+    if(!data || (data&3) || data>UINT32_MAX-capacity*2 ||
+       !void_vm_readable(data,capacity*2))return 0;
+    uint16_t last=0;
+    if(count)memcpy(&last,GPTR(data+(count-1)*2),2);
+    return !last;
+}
+
+/* Called only at the input-pump observation boundary with the machine owned.
+ * No allocation, guest call, JNI, blocking operation or lock handover occurs
+ * between these writes: guest GC/serialization and other guest threads cannot
+ * observe a half-swap. Both reflected StrProperties keep their guest allocator ownership.
+ * Login's offline fallback reads this+0xA0 (012071C8), not a class default object. */
+static void touch_profile_request(uint32_t viewport,uint32_t cls)
+{
+    static const char *names[]={"PortProfileCommand","PortProfileSubsystem","PortProfileName"};
+    static const char *types[]={"IntProperty","ObjectProperty","StrProperty"};
+    static const uint32_t sizes[]={4,4,12};
+    uint32_t o[3],command,object,kind,offset,a[3],b[3];
+    for(unsigned i=0;i<3;++i) {
+        o[i]=touch_property(cls,names[i],types[i]);
+        if(!o[i] || o[i]>65536-sizes[i] || viewport>UINT32_MAX-o[i]-sizes[i] ||
+           !void_vm_readable(viewport+o[i],sizes[i]) ||
+           !void_vm_writable(viewport+o[i],sizes[i]))return;
+        for(unsigned j=0;j<i;++j)
+            if(touch_overlap(o[i],sizes[i],o[j],sizes[j]))return;
+    }
+    if(!touch_member(viewport,o[0],&command) || command!=1)return;
+    /* Acknowledge even a rejected payload once; never retry a malformed ownership transfer. */
+    command=0;
+    if(touch_member(viewport,o[1],&object) && object && !(object&3) &&
+       touch_member(object,CLASS_OFFSET,&kind) && touch_class(kind,"OnlineSubsystemGameSpy") &&
+       (offset=touch_property(kind,"LocalProfileName","StrProperty")) && offset<=65536-12 &&
+       object<=UINT32_MAX-offset-12) {
+        uint32_t source=viewport+o[2],destination=object+offset;
+        int valid=1;
+        for(unsigned i=0;i<3;++i)
+            if(touch_overlap(destination,12,viewport+o[i],sizes[i]))valid=0;
+        if(valid && touch_profile_string(source,a) && touch_profile_string(destination,b)) {
+            if(touch_overlap(a[0],a[2]*2,b[0],b[2]*2))valid=0;
+            for(unsigned i=0;i<3;++i)
+                if(touch_overlap(a[0],a[2]*2,viewport+o[i],sizes[i]) ||
+                   touch_overlap(b[0],b[2]*2,viewport+o[i],sizes[i]))valid=0;
+            if(touch_overlap(a[0],a[2]*2,destination,12) ||
+               touch_overlap(b[0],b[2]*2,destination,12))valid=0;
+            if(valid) {
+                memcpy(GPTR(source),b,12);
+                memcpy(GPTR(destination),a,12);
+            }
+        }
+    }
+    memcpy(GPTR(viewport+o[0]),&command,4);
+}
+
 /* -1: not a VM-owned call; 0: no valid publisher; 1: mode/epoch/profile/identity.
  * Cache only immutable class metadata, never World/PC/Pawn pointers. */
 static int touch_game_read(uint32_t out[4],int deliver_menu)
@@ -188,12 +256,17 @@ static int touch_game_read(uint32_t out[4],int deliver_menu)
         touch_metadata.vehicle_flags=present ? details[3] : 0;
         touch_metadata.mute_gamepad=touch_property(viewport_class,"PortMuteGamepad","IntProperty");
         touch_metadata.openal_request=touch_property(viewport_class,"PortOpenALRequest","IntProperty");
+        touch_metadata.profile_command=touch_property(viewport_class,"PortProfileCommand","IntProperty");
         touch_metadata.steer=present ? details[4] : 0;
         touch_metadata.steer_reverse=present ? details[5] : 0;
         touch_metadata.steer_scale=present ? details[6] : 0;
         touch_metadata.controller_class=touch_metadata.scene_class=0;
         touch_metadata.viewport_class=viewport_class;
     }
+    uint32_t profile_command;
+    if(deliver_menu && touch_metadata.profile_command &&
+       touch_member(viewport,touch_metadata.profile_command,&profile_command) && profile_command==1)
+        touch_profile_request(viewport,viewport_class);
     uint32_t values[4];
     if (!touch_member(viewport, touch_metadata.mode, &values[0]) ||
         !touch_member(viewport, touch_metadata.epoch, &values[1]) ||
